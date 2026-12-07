@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Large dataset: do not put it in Git.
+data/standard/
+
+
+# Local files
+.idea/
+.vscode/
+*.log
+
+# Windows Zone Identifier
+*:Zone.Identifier

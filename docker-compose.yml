@@ -1,0 +1,211 @@
+# =====================================================================
+# Telecom CDR pipeline: Producer -> Kafka -> Spark -> HDFS -> Dashboard
+# Owner of this file: infrastructure (DevOps).
+# All shared values are in the .env file.
+# NOTE: The data in Kafka and HDFS is not kept after "docker compose down".
+# =====================================================================
+
+name: ${COMPOSE_PROJECT_NAME:-telecom}
+
+x-hadoop-common: &hadoop-common
+  image: ${HADOOP_IMAGE}
+  env_file:
+    - ./config/hadoop.env
+  networks:
+    - pipeline
+
+services:
+
+  # -------------------------------------------------------------------
+  # Kafka (KRaft mode, no ZooKeeper). Owner: producer colleague.
+  # -------------------------------------------------------------------
+  kafka:
+    image: ${KAFKA_IMAGE}
+    hostname: kafka
+    ports:
+      - "${KAFKA_EXTERNAL_PORT}:29092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:${KAFKA_EXTERNAL_PORT}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+    networks:
+      - pipeline
+
+  # One-shot job: create the Kafka topic, then stop.
+  kafka-init:
+    image: ${KAFKA_IMAGE}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server ${KAFKA_BOOTSTRAP}
+        --create --if-not-exists --topic ${KAFKA_TOPIC_CDR}
+        --partitions ${KAFKA_TOPIC_PARTITIONS} --replication-factor 1
+        && /opt/kafka/bin/kafka-topics.sh --bootstrap-server ${KAFKA_BOOTSTRAP} --list
+    restart: "no"
+    networks:
+      - pipeline
+
+  # -------------------------------------------------------------------
+  # Hadoop HDFS. Owner: Hadoop and dashboard colleague.
+  # -------------------------------------------------------------------
+  namenode:
+    <<: *hadoop-common
+    hostname: namenode
+    command: ["hdfs", "namenode"]
+    ports:
+      - "${NAMENODE_UI_PORT}:9870"
+    environment:
+      # The image formats the NameNode when this folder does not exist.
+      ENSURE_NAMENODE_DIR: "/tmp/hadoop/dfs/name"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/9870' && bash -c 'echo > /dev/tcp/namenode/8020'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  datanode:
+    <<: *hadoop-common
+    hostname: datanode
+    command: ["hdfs", "datanode"]
+    depends_on:
+      namenode:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/9864'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  # One-shot job: create the HDFS folders, then stop.
+  hdfs-init:
+    <<: *hadoop-common
+    depends_on:
+      datanode:
+        condition: service_healthy
+    # Keep the image entrypoint. It writes the Hadoop XML files from hadoop.env.
+    command:
+      - /bin/bash
+      - -c
+      - >
+        hdfs dfsadmin -safemode wait
+        && hdfs dfs -mkdir -p ${HDFS_RAW_DIR} ${HDFS_CURATED_DIR}
+        && hdfs dfs -chmod -R 777 /data
+        && hdfs dfs -ls /data
+    restart: "no"
+
+  # -------------------------------------------------------------------
+  # Spark (standalone cluster). Owner: Spark colleague.
+  # Spark jobs are in ./spark/jobs. Submit them with spark-submit.
+  # -------------------------------------------------------------------
+  spark-master:
+    image: ${SPARK_IMAGE}
+    hostname: spark-master
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
+    ports:
+      - "${SPARK_MASTER_UI_PORT}:8080"
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      KAFKA_BOOTSTRAP: ${KAFKA_BOOTSTRAP}
+      KAFKA_TOPIC_CDR: ${KAFKA_TOPIC_CDR}
+      HDFS_URL: ${HDFS_URL}
+      HDFS_RAW_DIR: ${HDFS_RAW_DIR}
+      HDFS_CURATED_DIR: ${HDFS_CURATED_DIR}
+      SPARK_KAFKA_PACKAGE: ${SPARK_KAFKA_PACKAGE}
+    volumes:
+      - ./spark/jobs:/opt/spark-jobs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/localhost/8080'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks:
+      - pipeline
+
+  spark-worker:
+    image: ${SPARK_IMAGE}
+    hostname: spark-worker
+    command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "${SPARK_MASTER_URL}"]
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY}
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES}
+    volumes:
+      - ./spark/jobs:/opt/spark-jobs:ro
+    networks:
+      - pipeline
+
+  # -------------------------------------------------------------------
+  # Producer: reads the CDR file and sends records to Kafka.
+  # Owner: producer colleague. Replace the placeholder in ./producer.
+  # -------------------------------------------------------------------
+  producer:
+    build: ./producer
+    image: ${COMPOSE_PROJECT_NAME:-telecom}/producer:local
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP: ${KAFKA_BOOTSTRAP}
+      KAFKA_TOPIC_CDR: ${KAFKA_TOPIC_CDR}
+      DATASET: ${DATASET}
+      CDR_FILE: ${CDR_FILE}
+      CELL_FILE: ${CELL_FILE}
+    volumes:
+      - ./data/${DATASET}:/data:ro
+    networks:
+      - pipeline
+
+  # -------------------------------------------------------------------
+  # Dashboard: shows the results.
+  # Owner: Hadoop and dashboard colleague. Replace the placeholder in ./dashboard.
+  # -------------------------------------------------------------------
+  dashboard:
+    build: ./dashboard
+    image: ${COMPOSE_PROJECT_NAME:-telecom}/dashboard:local
+    depends_on:
+      hdfs-init:
+        condition: service_completed_successfully
+    ports:
+      - "${DASHBOARD_PORT}:${DASHBOARD_PORT}"
+    environment:
+      DASHBOARD_PORT: ${DASHBOARD_PORT}
+      HDFS_URL: ${HDFS_URL}
+      HDFS_CURATED_DIR: ${HDFS_CURATED_DIR}
+      NAMENODE_WEB_URL: http://namenode:9870
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request; urllib.request.urlopen('http://localhost:' + os.environ['DASHBOARD_PORT'] + '/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    networks:
+      - pipeline
+
+networks:
+  pipeline:
+    name: ${COMPOSE_PROJECT_NAME:-telecom}-net

@@ -1,0 +1,90 @@
+# CI/CD pipeline for the telecom project.
+# 1. lint:   check the files. This job is fast.
+# 2. smoke:  start the full stack and run the smoke test.
+# 3. publish: push the images to GitHub Container Registry (main branch only).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yml
+        run: docker compose config --quiet
+
+      - name: Lint the Dockerfiles
+        run: |
+          for f in producer/Dockerfile dashboard/Dockerfile; do
+            echo "Lint $f"
+            docker run --rm -i hadolint/hadolint < "$f"
+          done
+
+      - name: Lint the shell scripts
+        run: shellcheck scripts/*.sh
+
+      - name: Compile the Python files
+        run: python3 -m py_compile producer/app.py dashboard/app.py spark/jobs/*.py
+
+  smoke:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the images
+        run: docker compose build
+
+      - name: Start the stack
+        run: docker compose up -d
+
+      - name: Run the smoke test
+        run: bash scripts/smoke_test.sh
+
+      - name: Show the logs on failure
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v
+
+  publish:
+    needs: smoke
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the images
+        run: |
+          OWNER="$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          for svc in producer dashboard; do
+            IMAGE="ghcr.io/${OWNER}/telecom-${svc}"
+            docker build -t "${IMAGE}:${GITHUB_SHA::7}" -t "${IMAGE}:latest" "./${svc}"
+            docker push --all-tags "${IMAGE}"
+          done
