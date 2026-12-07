@@ -1,0 +1,52 @@
+name: telecom-storage-benchmark-lab
+
+services:
+  lab-runner:
+    image: ${SPARK_IMAGE}
+    container_name: telecom-lab-runner
+    user: root
+    environment:
+      SPARK_MASTER_URL: ${SPARK_MASTER_URL}
+      HDFS_URL: ${HDFS_URL}
+      HDFS_LAB_DIR: ${HDFS_LAB_DIR}
+      DATASET: ${DATASET}
+      CDR_FILE: ${HDFS_URL}${HDFS_LAB_DIR}/input/${DATASET}/cdr.jsonl.gz
+      CELL_FILE: ${HDFS_URL}${HDFS_LAB_DIR}/input/${DATASET}/cell_inventory.csv
+      DRIVER_MEMORY: ${DRIVER_MEMORY}
+      EXECUTOR_MEMORY: ${EXECUTOR_MEMORY}
+      EXECUTOR_CORES: ${EXECUTOR_CORES}
+    volumes:
+      - ./jobs:/opt/lab-jobs:ro
+      - ./docs:/opt/lab-docs
+      - ../data/${DATASET}:/local_data:ro
+    networks:
+      - external_pipeline
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        echo "=== [0/2] Staging input dataset (${DATASET}) to HDFS for distributed Spark workers ==="
+        /opt/spark/bin/spark-submit --master "local[1]" /opt/lab-jobs/stage_to_hdfs.py
+
+        echo "=== [1/2] Running Task 7: HDFS Storage, Partitioning & Compression Lab ==="
+        /opt/spark/bin/spark-submit \
+          --master "${SPARK_MASTER_URL}" \
+          --driver-memory "${DRIVER_MEMORY}" \
+          --executor-memory "${EXECUTOR_MEMORY}" \
+          --total-executor-cores "${EXECUTOR_CORES}" \
+          /opt/lab-jobs/task7_hdfs_parquet_lab.py
+
+        echo "=== [2/2] Running Task 8: End-to-End Performance & Skew Benchmark ==="
+        /opt/spark/bin/spark-submit \
+          --master "${SPARK_MASTER_URL}" \
+          --driver-memory "${DRIVER_MEMORY}" \
+          --executor-memory "${EXECUTOR_MEMORY}" \
+          --total-executor-cores "${EXECUTOR_CORES}" \
+          /opt/lab-jobs/task8_perf_benchmark.py
+
+        echo "=== ALL DONE! Reports generated in storage_benchmark_lab/docs/ ==="
+
+networks:
+  external_pipeline:
+    external: true
+    name: ${NETWORK_NAME:-telecom-net}
