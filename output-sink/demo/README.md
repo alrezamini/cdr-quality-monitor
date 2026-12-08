@@ -1,0 +1,34 @@
+# دموی Kafka تا ClickHouse روی DEV و Standard
+
+این دمو یک تصویر Spark 4.2.1 با کانکتور Kafka و کانکتور رسمی ClickHouse 0.11.0 برای هر دو مجموعه بالا می‌آورد. Kafka و تاپیک مجموعه باید در دسترس باشند. کانتینر ClickHouse دمو جدول و کاربر محدود خودش را دارد.
+
+از ریشهٔ `Spark-CDR` در Git Bash، فایل نمونه را کپی کنید و برای `DEMO_ADMIN_PASSWORD` و `DEMO_WRITER_PASSWORD` دو رمز جدا قرار دهید.
+
+```bash
+cp output-sink/demo/.env.demo.example output-sink/demo/.env.demo
+docker compose --env-file config/.env.dev --env-file output-sink/demo/.env.demo -f output-sink/demo/compose.yaml up -d --build --wait
+docker compose --env-file config/.env.dev --env-file output-sink/demo/.env.demo -f output-sink/demo/compose.yaml ps
+```
+
+برای اجرای Standard، در همهٔ فرمان‌های این صفحه `config/.env.dev` را با `config/.env.standard` جایگزین کنید. DEV و Standard نام پروژهٔ Compose، داده و Checkpoint و پورت‌های مستقل دارند. در `ps` هر دو سرویس باید `healthy` باشند. اگر شبکه یا Broker متفاوت است، `KAFKA_NETWORK`، `KAFKA_BOOTSTRAP_SERVERS` و `KAFKA_TOPIC` را در فایل پروفایل تنظیم کنید. اگر تاپیک خالی باشد، سرویس سالم می‌تواند تا رسیدن پیام منتظر بماند. [Spark UI دمو DEV](http://127.0.0.1:14041/StreamingQuery/) · [Spark UI دمو Standard](http://127.0.0.1:14043/StreamingQuery/)
+
+برای بررسی نتیجه، اول وضعیت Spark و سپس خود جدول مقصد را ببینید.
+
+```bash
+docker compose --env-file config/.env.dev --env-file output-sink/demo/.env.demo -f output-sink/demo/compose.yaml logs --tail 50 spark
+docker compose --env-file config/.env.dev --env-file output-sink/demo/.env.demo -f output-sink/demo/compose.yaml exec -T clickhouse bash -c 'clickhouse-client --user cdr_demo_writer --password "$DEMO_WRITER_PASSWORD" --query "SELECT count() AS windows FROM default.cdr_metrics_demo FINAL"'
+```
+
+عدد ۳۰۰ مربوط به snapshot تأییدشدهٔ فعلی DEV و Watermark چهار دقیقه است. تاپیک خالی، ترتیب دیگری از ورود و پنجره‌های هنوز باز می‌توانند نتیجه را تغییر دهند.
+
+در آزمون Compose روی Kafka تیم، پرس‌وجوی جدول **۳۰۰ ردیف و ۷٬۵۰۰ تماس** را قبل و بعد از توقف کامل نشان داد. بعد از شروع دوباره، هر دو سرویس `healthy` بودند و دو Query در Spark UI فعال بودند.
+
+## توقف و ادامه با همان داده و Checkpoint
+
+```bash
+docker compose --env-file config/.env.dev --env-file output-sink/demo/.env.demo -f output-sink/demo/compose.yaml stop
+docker compose --env-file config/.env.dev --env-file output-sink/demo/.env.demo -f output-sink/demo/compose.yaml up -d --wait
+docker compose --env-file config/.env.dev --env-file output-sink/demo/.env.demo -f output-sink/demo/compose.yaml ps
+```
+
+دادهٔ ClickHouse و Checkpoint Spark روی دو Volume پایدار همان پروفایل هستند. با اجرای دوباره، Spark از آفست ذخیره‌شده ادامه می‌دهد. `init-clickhouse.sh` هنگام ایجاد دیتادایرکتوری تازه اجرا می‌شود. در راه‌اندازی دوباره، همان رمز نویسنده را نگه دارید. برای اتصال به جدول موجود تیم در هر مجموعه، از الگوی `output-sink/.env.clickhouse.example` و فرمان `spark-pipeline/run_stream.sh` استفاده کنید.

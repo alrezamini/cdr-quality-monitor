@@ -1,0 +1,20 @@
+# تنظیمات محلی، دادهٔ تحویلی و خروجی‌های بازتولیدپذیر را خارج از Git نگه می‌دارد.
+.env
+.env.*
+!.env.clickhouse.example
+!.env.demo.example
+!/config/.env.dev
+!/config/.env.standard
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+/CDR-source/
+/POURIA/
+/NVIDIA Corporation/
+/reports/*
+!/reports/handoff/
+/reports/handoff/*
+!/reports/handoff/.gitkeep
+/checkpoints/
+spark-warehouse/

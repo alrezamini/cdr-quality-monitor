@@ -1,0 +1,4 @@
+# وابستگی Python برای Spark. Java 17 و کانکتورهای Kafka و ClickHouse سمت JVM هستند.
+# JAR رسمی ClickHouse: com.clickhouse.spark:clickhouse-spark-runtime-4.2_2.13:0.11.0
+# اجرای Docker و دریافت JAR در output-sink/demo/Dockerfile تعریف شده است.
+pyspark==4.2.1

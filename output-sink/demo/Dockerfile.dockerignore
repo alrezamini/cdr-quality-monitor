@@ -1,0 +1,15 @@
+# فقط ماژول‌های لازم دموی Spark را وارد build context می‌کند.
+**
+!ingest-of-kafka/
+!ingest-of-kafka/kafka_ingest/
+!ingest-of-kafka/kafka_ingest/*.py
+!spark-pipeline/
+!spark-pipeline/spark_cdr/
+!spark-pipeline/spark_cdr/*.py
+!spark-pipeline/jobs/
+!spark-pipeline/jobs/stream.py
+!spark-pipeline/spark-ui/
+!spark-pipeline/spark-ui/spark-ui.conf
+!output-sink/
+!output-sink/clickhouse_sink/
+!output-sink/clickhouse_sink/*.py

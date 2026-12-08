@@ -1,0 +1,69 @@
+# دموی مستقل Spark تا ClickHouse با پروفایل انتخاب‌شدهٔ Kafka.
+name: ${CDR_COMPOSE_PROJECT:-spark-cdr-demo}
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.8
+    environment:
+      CLICKHOUSE_USER: cdr_demo_admin
+      CLICKHOUSE_PASSWORD: ${DEMO_ADMIN_PASSWORD:?Set DEMO_ADMIN_PASSWORD in .env.demo}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+      DEMO_WRITER_PASSWORD: ${DEMO_WRITER_PASSWORD:?Set DEMO_WRITER_PASSWORD in .env.demo}
+    ports:
+      - "127.0.0.1:${DEMO_CLICKHOUSE_PORT:-18123}:8123"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./init-clickhouse.sh:/docker-entrypoint-initdb.d/10-cdr-demo.sh:ro
+    healthcheck:
+      test: [CMD-SHELL, 'clickhouse-client --user cdr_demo_writer --password "$$DEMO_WRITER_PASSWORD" --query "SELECT count() FROM default.cdr_metrics_demo"']
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 10s
+    networks: [demo]
+  spark:
+    image: ${SPARK_IMAGE:-spark-cdr-runtime:4.2.1}
+    build:
+      context: ../..
+      dockerfile: output-sink/demo/Dockerfile
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      CDR_PROFILE: ${CDR_PROFILE:-dev}
+      CDR_SOURCE: kafka
+      CDR_EXPECTED_CALLS: ${CDR_EXPECTED_CALLS:-}
+      CDR_WATERMARK_DELAY: ${CDR_WATERMARK_DELAY:-4 minutes}
+      CDR_TRIGGER_INTERVAL: ${CDR_TRIGGER_INTERVAL:-10 seconds}
+      CDR_MAX_OFFSETS_PER_TRIGGER: ${CDR_MAX_OFFSETS_PER_TRIGGER:-2000}
+      CDR_SNAPSHOT_TIMEOUT_SECONDS: ${CDR_SNAPSHOT_TIMEOUT_SECONDS:-180}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-cdr-events-dev}
+      KAFKA_STARTING_OFFSETS: ${KAFKA_STARTING_OFFSETS:-earliest}
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_DATABASE: default
+      CLICKHOUSE_TABLE: cdr_metrics_demo
+      CLICKHOUSE_USER: cdr_demo_writer
+      CLICKHOUSE_PASSWORD: ${DEMO_WRITER_PASSWORD:?Set DEMO_WRITER_PASSWORD in .env.demo}
+    ports:
+      - "127.0.0.1:${DEMO_SPARK_UI_PORT:-14041}:4040"
+    volumes:
+      - ../../${CDR_DATA_PATH:-CDR-source/dev}:/input:ro
+      - spark-state:/demo-state
+    cpus: ${SPARK_CPUS:-2}
+    mem_limit: ${SPARK_MEMORY_LIMIT:-2g}
+    command: [--master, '${SPARK_MASTER:-local[2]}', --driver-memory, '${SPARK_DRIVER_MEMORY:-768m}', --properties-file, /app/spark-ui.conf, --conf, spark.sql.session.timeZone=UTC, --conf, 'spark.sql.shuffle.partitions=${SPARK_SHUFFLE_PARTITIONS:-4}', /app/job.py]
+    healthcheck:
+      test: [CMD, python3, -c, "import urllib.request; body=urllib.request.urlopen('http://127.0.0.1:4040/StreamingQuery/', timeout=3).read(); assert b'cdr_clickhouse_metrics' in body and b'cdr_quarantine' in body"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks: [demo, kafka]
+networks:
+  demo:
+  kafka:
+    external: true
+    name: ${KAFKA_NETWORK:-cdr-quality-monitor_default}
+volumes:
+  clickhouse-data:
+  spark-state:
