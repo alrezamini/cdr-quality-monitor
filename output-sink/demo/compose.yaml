@@ -22,6 +22,7 @@ services:
     networks: [demo]
   spark:
     image: ${SPARK_IMAGE:-spark-cdr-runtime:4.2.1}
+    restart: unless-stopped
     build:
       context: ../..
       dockerfile: output-sink/demo/Dockerfile

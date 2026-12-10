@@ -5,7 +5,7 @@ import os
 import re
 from time import perf_counter
 
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import DataFrame, SparkSession, functions as F
 
 
 # فقط تنظیمات اتصال را به کانکتور می‌دهد و نام مقصد و محدودهٔ batch را بررسی می‌کند.
@@ -48,6 +48,23 @@ def configure_clickhouse(spark: SparkSession) -> tuple[dict[str, str], int]:
     return options, write_partitions
 
 
+# Appends rows with their source tag and version for ReplacingMergeTree(version).
+def append_rows(frame: DataFrame, options: dict[str, str], write_partitions: int, source: str, version: int) -> None:
+    """Append metric rows to ClickHouse with the given source and version.
+
+    Args:
+        frame: Metric rows with the table columns except source and version.
+        options: ClickHouse connection options.
+        write_partitions: Max writer partitions; zero keeps the partitions.
+        source: Row origin, "stream" or "batch".
+        version: Row version. The highest version of a key wins after merge or FINAL.
+    """
+    frame = frame.withColumn("source", F.lit(source)).withColumn("version", F.lit(version).cast("long"))
+    if write_partitions:
+        frame = frame.coalesce(write_partitions)
+    frame.write.format("clickhouse").options(**options).mode("append").save()
+
+
 # هر micro-batch را با یک action کامل مصرف و مدت نوشتن آن را ثبت می‌کند.
 def write_metrics(batch: DataFrame, batch_id: int, options: dict[str, str], write_partitions: int) -> None:
     """نتایج نهایی را به‌صورت Append با کانکتور رسمی ثبت می‌کند.
@@ -59,7 +76,6 @@ def write_metrics(batch: DataFrame, batch_id: int, options: dict[str, str], writ
         write_partitions: سقف پارتیشن‌های نویسنده؛ صفر یعنی حفظ پارتیشن‌ها.
     """
     started = perf_counter()
-    if write_partitions:
-        batch = batch.coalesce(write_partitions)
-    batch.write.format("clickhouse").options(**options).mode("append").save()
+    # Stream rows use version 1, so any later reconcile row replaces them.
+    append_rows(batch, options, write_partitions, source="stream", version=1)
     print(f"CLICKHOUSE_BATCH id={batch_id} write_ms={(perf_counter() - started) * 1000:.0f}", flush=True)

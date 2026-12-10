@@ -2,6 +2,7 @@
 """تطبیق Streaming و Batch مستقل و ثبت پنجره‌های نیازمند اصلاح."""
 
 import json
+import time
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +11,7 @@ from pyspark import StorageLevel
 from pyspark.sql import DataFrame, SparkSession, functions as F
 from pyspark.sql.streaming import StreamingQuery
 
+from clickhouse_sink.writer import append_rows, configure_clickhouse
 from kafka_ingest.reader import kafka_reader, snapshot_offsets
 
 from spark_cdr.batch import batch_metrics
@@ -20,7 +22,8 @@ from spark_cdr.streaming import start_queries
 
 
 # منتظر پایان snapshot می‌ماند و تعداد پیام‌ها و آفست پایانی را کنترل می‌کند.
-def check_stream(query: StreamingQuery, ending: dict, settings: Settings, listener: SnapshotProgress) -> list:
+def check_stream(query: StreamingQuery, ending: dict, settings: Settings,
+                 listener: SnapshotProgress) -> tuple[list, int]:
     """تأیید می‌کند خواندن جریانی دقیقاً در محدودهٔ توافق‌شده تمام شده است.
 
     Args:
@@ -30,7 +33,7 @@ def check_stream(query: StreamingQuery, ending: dict, settings: Settings, listen
         listener: گزارش کامل micro-batchها تا پایان Query.
 
     Returns:
-        فهرست progressهای واقعی Spark برای گزارش Watermark و تعداد batch.
+        Spark progress list and the number of Kafka rows read.
     """
     if not query.awaitTermination(settings.snapshot_timeout):
         raise TimeoutError(f"Kafka snapshot did not finish in {settings.snapshot_timeout} seconds.")
@@ -39,15 +42,16 @@ def check_stream(query: StreamingQuery, ending: dict, settings: Settings, listen
     raw_end = ends[-1] if ends else None
     actual_end = json.loads(raw_end) if isinstance(raw_end, str) else raw_end
     actual_calls = sum(batch["numInputRows"] for batch in progress)
-    if actual_end != ending or actual_calls != settings.expected_calls:
-        raise ValueError(f"Kafka {settings.dataset} snapshot changed or record count differed: "
-                         f"ending={actual_end}; expected rows={settings.expected_calls}, observed={actual_calls}.")
-    return progress
+    # The producer is at-least-once, so Kafka may hold extra copies. Spark drops them.
+    if actual_end != ending or actual_calls < settings.expected_calls:
+        raise ValueError(f"Kafka {settings.dataset} snapshot changed or has too few rows: "
+                         f"ending={actual_end}; expected at least {settings.expected_calls}, observed={actual_calls}.")
+    return progress, actual_calls
 
 
 # همان محدودهٔ پیام را در Batch می‌خواند و برابری آن را با فایل اصلی می‌سنجد.
 def reference_metrics(spark: SparkSession, settings: Settings, inventory: DataFrame,
-                      telemetry: DataFrame, output_schema) -> DataFrame:
+                      telemetry: DataFrame, output_schema) -> tuple[DataFrame, dict]:
     """فایل مرجع و پیام‌های Kafka را مقایسه و خروجی کامل Batch را می‌سازد.
 
     Args:
@@ -58,28 +62,40 @@ def reference_metrics(spark: SparkSession, settings: Settings, inventory: DataFr
         output_schema: انواع خروجیِ ثبت‌شدهٔ Streaming.
 
     Returns:
-        آمار مرجع با ترتیب و نوع ستون‌های خروجی جریانی.
+        Reference metrics with the stream output columns, and Kafka input checks.
+
+    Raises:
+        ValueError: If a record of the input file is missing from the Kafka snapshot.
     """
-    batch = (
-        kafka_reader(spark.read, settings).option("endingOffsets", settings.ending_offsets).load()
-        .select(F.regexp_replace(F.col("value").cast("string"), r"[\r\n]+$", "").alias("record"))
+    # The reference comes from the Kafka snapshot, so Kafka-only late records are counted.
+    kafka = (
+        read_raw_calls(spark, settings)
+        .withColumn("raw", F.regexp_replace("raw", r"[\r\n]+$", ""))
         .persist(StorageLevel.DISK_ONLY)
     )
     try:
-        local = read_raw_calls(spark, replace(settings, source="file"))
-        local_payload = local.select(F.col("raw").alias("record"))
-        if (
-            batch.count() != settings.expected_calls or local_payload.count() != settings.expected_calls
-            or batch.exceptAll(local_payload).limit(1).count()
-        ):
-            raise ValueError(f"Kafka snapshot does not match the supplied {settings.dataset} file.")
-        reference = batch_metrics(local, inventory, telemetry).select(
+        records = kafka.select("raw").distinct()
+        # The input file is only a sanity check: all its records must be in Kafka.
+        local = read_raw_calls(spark, replace(settings, source="file")).select("raw")
+        if local.count() != settings.expected_calls:
+            raise ValueError(f"The {settings.dataset} file does not have {settings.expected_calls} records.")
+        missing = local.subtract(records).count()
+        if missing:
+            raise ValueError(f"{missing} records of the {settings.dataset} file are missing from the Kafka snapshot.")
+        kafka_rows = kafka.count()
+        checks = {
+            "kafka_rows": kafka_rows,
+            "exact_duplicate_rows": kafka_rows - records.count(),
+            "kafka_only_records": records.subtract(local).count(),
+        }
+        # batch_metrics keeps the first valid copy of each event_id in Kafka order.
+        reference = batch_metrics(kafka, inventory, telemetry).select(
             *[F.col(field.name).cast(field.dataType).alias(field.name) for field in output_schema]
         ).persist(StorageLevel.MEMORY_AND_DISK)
         reference.count()
-        return reference
+        return reference, checks
     finally:
-        batch.unpersist()
+        kafka.unpersist()
 
 
 # اختلاف‌های Streaming را طبقه‌بندی و ترتیب تحویل کامل DEV را ثبت می‌کند.
@@ -98,7 +114,7 @@ def reconcile_outputs(spark: SparkSession, settings: Settings, inventory: DataFr
         تعداد پنجره‌های نهایی، باز و اصلاح‌شده به همراه جمع آمار تحویل.
     """
     observed = spark.read.parquet(str(settings.output_dir / "metrics")).persist(StorageLevel.MEMORY_AND_DISK)
-    reference = reference_metrics(spark, settings, inventory, telemetry, observed.schema)
+    reference, checks = reference_metrics(spark, settings, inventory, telemetry, observed.schema)
     try:
         verified = observed.intersectAll(reference)
         differences = reference.exceptAll(verified)
@@ -128,6 +144,7 @@ def reconcile_outputs(spark: SparkSession, settings: Settings, inventory: DataFr
                 "closed_windows_corrected": counts.closed_corrected,
                 "reconciled_rows": stats.windows,
                 "reconciled_calls": stats.calls,
+                **checks,
             }
         finally:
             result.unpersist()
@@ -152,6 +169,8 @@ def main() -> None:
     spark.streams.addListener(listener)
     try:
         spark.sparkContext.setLogLevel("WARN")
+        # Check the ClickHouse table before the long snapshot run.
+        options, write_partitions = configure_clickhouse(spark)
         inventory, telemetry = read_references(spark, snapshot)
         raw = (
             kafka_reader(spark.readStream, snapshot).option("maxOffsetsPerTrigger", snapshot.max_offsets).load()
@@ -163,7 +182,7 @@ def main() -> None:
                 available_now=True,
             )
             try:
-                progress = check_stream(queries[0], end, snapshot, listener)
+                progress, kafka_rows = check_stream(queries[0], end, snapshot, listener)
                 check_stream(queries[1], end, snapshot, listener)
             finally:
                 for query in queries:
@@ -171,6 +190,10 @@ def main() -> None:
                         query.stop()
         watermarks = [batch["eventTime"]["watermark"] for batch in progress if "watermark" in batch["eventTime"]]
         stats = reconcile_outputs(spark, snapshot, inventory, telemetry, watermarks[-1])
+        # Epoch milliseconds: always above stream rows (1) and earlier reconcile runs.
+        version = time.time_ns() // 1_000_000
+        reconciled = spark.read.parquet(str(snapshot.output_dir / "reconciled"))
+        append_rows(reconciled, options, write_partitions, source="batch", version=version)
         quarantine = snapshot.output_dir / "quarantine"
         rejected = spark.read.parquet(str(quarantine)).count() if any(quarantine.glob("*.parquet")) else 0
         summary = {
@@ -181,6 +204,10 @@ def main() -> None:
             "watermark_delay": snapshot.watermark_delay,
             "last_watermark_utc": watermarks[-1],
             "input_calls": snapshot.expected_calls,
+            # Kafka rows above the file count: producer duplicates or injected records.
+            "extra_kafka_rows": kafka_rows - snapshot.expected_calls,
+            "clickhouse_table": f"{options['database']}.{options['table']}",
+            "clickhouse_version": version,
             "data_micro_batches": sum(batch["numInputRows"] > 0 for batch in progress),
             "quarantine_rows": rejected,
             **stats,
@@ -191,7 +218,10 @@ def main() -> None:
         print(f"Batch reconciliation | Open filled: {stats['open_windows_filled']} | "
               f"Closed corrected: {stats['closed_windows_corrected']} | "
               f"Final rows: {stats['reconciled_rows']} | Calls: {stats['reconciled_calls']}")
-        print(f"VERIFIED: committed Kafka snapshot matches the {snapshot.dataset} input file.")
+        print(f"VERIFIED: all {snapshot.dataset} file records are in the Kafka snapshot | "
+              f"Exact duplicates: {stats['exact_duplicate_rows']} | Kafka-only: {stats['kafka_only_records']}")
+        print(f"ClickHouse | Table: {summary['clickhouse_table']} | Rows: {stats['reconciled_rows']} | "
+              f"source=batch | version={version}")
     finally:
         spark.streams.removeListener(listener)
         spark.stop()

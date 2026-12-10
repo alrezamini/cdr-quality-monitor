@@ -5,7 +5,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 FIELDS = ("event_id", "subscriber_id", "cell_id", "start_ts", "end_ts", "outcome", "schema_version")
 OUTCOMES = ("COMPLETED", "DROPPED", "FAILED")
@@ -165,6 +165,8 @@ class Validation:
 
         if len(timestamps) == 2 and timestamps["start_ts"][0] > timestamps["end_ts"][0]:
             errors.add("start_after_end")
+        if "end_ts" in timestamps and timestamps["end_ts"][0] > datetime.now(timezone.utc) + timedelta(minutes=10):
+            errors.add("future_timestamp")
         if errors:
             return self.reject(errors)
 

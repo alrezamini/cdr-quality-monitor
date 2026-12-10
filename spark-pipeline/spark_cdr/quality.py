@@ -83,6 +83,8 @@ def validate_records(lines: DataFrame, inventory: DataFrame) -> DataFrame:
                F.lit("invalid_outcome")),
         F.when((raw_types["start_ts"] == "STRING") & (raw_types["end_ts"] == "STRING")
                & (F.col("_start") > F.col("_end")), F.lit("start_after_end")),
+        F.when(F.col("_end") > F.current_timestamp() + F.expr("INTERVAL 10 MINUTES"),
+               F.lit("future_timestamp")),
     ])
     reasons = (
         F.when(F.col("_payload").isNull(), F.array(F.lit("malformed_json")))

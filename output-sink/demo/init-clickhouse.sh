@@ -20,13 +20,32 @@ CREATE TABLE IF NOT EXISTS default.cdr_metrics_demo
     latency_ms Nullable(UInt16),
     dl_mbps Nullable(UInt16),
     utilization_pct Nullable(UInt8),
-    rsrp_dbm Nullable(Int8)
+    rsrp_dbm Nullable(Int8),
+    source LowCardinality(String),
+    version UInt64
 )
-ENGINE = ReplacingMergeTree
+ENGINE = ReplacingMergeTree(version)
 ORDER BY (cell_id, window_start);
+
+-- Dashboards read these views. FINAL keeps only the newest version of each window.
+CREATE VIEW IF NOT EXISTS default.cdr_metrics_final AS
+SELECT * FROM default.cdr_metrics_demo FINAL;
+
+-- Alert: at least two adjacent minutes with >= 15 established calls and drop rate > 20%.
+CREATE VIEW IF NOT EXISTS default.cdr_alert_windows AS
+WITH w AS (SELECT cell_id, region_id, window_start, dropped_calls AS d,
+                  completed_calls + dropped_calls AS est
+           FROM default.cdr_metrics_demo FINAL),
+     hot AS (SELECT * FROM w WHERE est >= 15 AND 100 * d / est > 20)
+SELECT DISTINCT a.cell_id, a.region_id, a.window_start
+FROM hot AS a INNER JOIN hot AS b ON a.cell_id = b.cell_id
+WHERE b.window_start = a.window_start + INTERVAL 1 MINUTE
+   OR b.window_start = a.window_start - INTERVAL 1 MINUTE;
 
 CREATE USER IF NOT EXISTS cdr_demo_writer IDENTIFIED WITH sha256_password BY {writer_password:String};
 GRANT SELECT, INSERT ON default.cdr_metrics_demo TO cdr_demo_writer;
+GRANT SELECT ON default.cdr_metrics_final TO cdr_demo_writer;
+GRANT SELECT ON default.cdr_alert_windows TO cdr_demo_writer;
 GRANT SELECT ON system.clusters TO cdr_demo_writer;
 GRANT SELECT ON system.columns TO cdr_demo_writer;
 GRANT SELECT ON system.databases TO cdr_demo_writer;

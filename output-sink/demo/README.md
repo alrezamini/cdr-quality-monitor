@@ -32,3 +32,26 @@ docker compose --env-file config/.env.dev --env-file output-sink/demo/.env.demo 
 ```
 
 دادهٔ ClickHouse و Checkpoint Spark روی دو Volume پایدار همان پروفایل هستند. با اجرای دوباره، Spark از آفست ذخیره‌شده ادامه می‌دهد. `init-clickhouse.sh` هنگام ایجاد دیتادایرکتوری تازه اجرا می‌شود. در راه‌اندازی دوباره، همان رمز نویسنده را نگه دارید. برای اتصال به جدول موجود تیم در هر مجموعه، از الگوی `output-sink/.env.clickhouse.example` و فرمان `spark-pipeline/run_stream.sh` استفاده کنید.
+
+## ترتیب اجرا، Reconcile و قانون Replay
+
+جدول `cdr_metrics_demo` از نوع `ReplacingMergeTree(version)` است. Stream ردیف‌ها را با `source='stream'` و `version=1` می‌نویسد. Reconcile ردیف‌های نهایی درست را با `source='batch'` و `version` برابر زمان اجرا (میلی‌ثانیهٔ epoch) می‌نویسد. پس آخرین اجرای Reconcile همیشه برنده است و اجرای دوباره‌اش همان نتیجه را می‌دهد.
+
+**ترتیب اجرا در هر Replay:**
+
+1. دمو را بالا بیاورید (بخش بالا). Stream پنجره‌ها را بعد از رد شدن Watermark می‌نویسد. روی DEV حدود ۳۰۰ پنجره و ۷٬۵۰۰ تماس. پنجره‌های ۵ دقیقهٔ آخر و رکوردهای دیررس هنوز در جدول نیستند.
+2. وقتی Producer تمام شد، Reconcile را اجرا کنید. این job همان snapshot کافکا را می‌خواند، مرجع Batch را می‌سازد و پنجره‌های نهایی را در ClickHouse می‌نویسد:
+
+```bash
+cp output-sink/.env.clickhouse.example output-sink/.env.clickhouse.dev
+# در فایل بالا: CLICKHOUSE_HOST=clickhouse، CLICKHOUSE_DATABASE=default، CLICKHOUSE_TABLE=cdr_metrics_demo،
+# CLICKHOUSE_USER=cdr_demo_writer و CLICKHOUSE_PASSWORD برابر DEMO_WRITER_PASSWORD
+bash spark-pipeline/run_archive.sh dev
+bash scripts/check_clickhouse_final.sh dev reconciled
+```
+
+کانتینر Reconcile هم به شبکهٔ Kafka (`KAFKA_NETWORK`) و هم به شبکهٔ دمو (`<CDR_COMPOSE_PROJECT>_demo`) وصل می‌شود، پس نام `clickhouse` را پیدا می‌کند. این کار به Docker نسخهٔ ۲۵ یا بالاتر نیاز دارد. برای ClickHouse تیم که روی شبکهٔ Kafka است، `CLICKHOUSE_NETWORK=` (خالی) بگذارید.
+
+**داشبورد همیشه باید از `default.cdr_metrics_final` (یا `FINAL`) بخواند.** بدون `FINAL`، ردیف‌های stream و batch تا merge پس‌زمینه کنار هم می‌مانند و عددها بزرگ‌تر و متغیر می‌شوند. هشدارها در view آمادهٔ `default.cdr_alert_windows` هستند.
+
+**قانون Replay:** برای Replay از اول، این سه را **با هم** پاک کنید: Checkpoint Producer، تاپیک Kafka و Checkpoint Spark (Volume `spark-state`). اگر فقط یکی پاک شود، Spark آفست اشتباه می‌خواند یا داده را دوباره نمی‌خواند. جدول ClickHouse می‌تواند بماند، چون نسخه‌دار است و Reconcile بعدی برنده می‌شود.
