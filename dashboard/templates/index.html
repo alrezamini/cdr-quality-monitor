@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Telecom CDR Quality & Telemetry NOC</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.6/dist/chart.umd.min.js"></script>
+  <link rel="stylesheet" href="/static/style.css?v=5" />
+</head>
+<body>
+  <div id="loadingBar" class="loading-bar"></div>
+
+  <header>
+    <div class="brand">
+      <div class="brand-title">
+        <span class="pulse-dot" id="pulseDot"></span>
+        <h1>Telecom CDR Quality & Telemetry NOC</h1>
+      </div>
+      <div class="subtitle">
+        <span>Real-Time 1-Minute Window Analytics</span>
+        <span id="reportRangeBadge" class="period-pill">Report Period (UTC): Loading...</span>
+      </div>
+    </div>
+
+    <div class="header-actions">
+      <label class="toggle-wrap" title="Refresh metrics automatically every 5 seconds">
+        <input type="checkbox" id="autoRefreshToggle" onchange="toggleAutoRefresh()" />
+        <span>Auto-Refresh (5s)</span>
+      </label>
+      <a class="nav-btn" href="/docs" target="_blank">Swagger API (/docs)</a>
+      <a class="nav-btn" href="/health" target="_blank">/health</a>
+      <span id="healthBadge" class="badge">Connecting...</span>
+    </div>
+  </header>
+
+  <section class="filter-panel">
+    <div class="filter-top">
+      <span class="filter-title">Operational Scope & Time Window (UTC)</span>
+      <div class="presets">
+        <span style="font-size:0.75rem;color:var(--muted);margin-right:4px;">Quick Range:</span>
+        <button type="button" class="preset-btn active" id="presetAll" onclick="applyPreset('all')">Full Dataset</button>
+        <button type="button" class="preset-btn" id="preset15m" onclick="applyPreset('15m')">Last 15 Min</button>
+        <button type="button" class="preset-btn" id="preset5m" onclick="applyPreset('5m')">Last 5 Min</button>
+      </div>
+    </div>
+
+    <div class="filters">
+      <div class="field">
+        <label>Region ID</label>
+        <select id="regionSelect"><option value="">All Regions</option></select>
+      </div>
+      <div class="field">
+        <label>Cell Tower ID</label>
+        <select id="cellSelect"><option value="">All Cells</option></select>
+      </div>
+      <div class="field">
+        <label>Start Time (UTC)</label>
+        <input type="datetime-local" id="startTime" step="60" />
+      </div>
+      <div class="field">
+        <label>End Time (UTC)</label>
+        <input type="datetime-local" id="endTime" step="60" />
+      </div>
+      <div class="btn-group">
+        <button type="button" class="primary" onclick="loadDashboard()">Apply Filters</button>
+        <button type="button" class="secondary" onclick="resetFilters()">Reset</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="kpis">
+    <div class="kpi">
+      <div class="title">1-Min Windows</div>
+      <div class="val" id="kpiWindows">-</div>
+      <div class="sub">Aggregated cell buckets</div>
+    </div>
+    <div class="kpi ok">
+      <div class="title">Completed Calls</div>
+      <div class="val" style="color:var(--ok)" id="kpiCompleted">-</div>
+      <div class="sub" id="kpiSuccessRate">Success Rate: -</div>
+      <div class="kpi-bar"><div class="kpi-fill ok" id="barSuccess" style="width:0%"></div></div>
+    </div>
+    <div class="kpi danger">
+      <div class="title">Avg Drop Rate</div>
+      <div class="val" style="color:var(--danger)" id="kpiDrop">-</div>
+      <div class="sub" id="kpiDropCount">Dropped: -</div>
+      <div class="kpi-bar"><div class="kpi-fill danger" id="barDrop" style="width:0%"></div></div>
+    </div>
+    <div class="kpi warn">
+      <div class="title">Avg Fail Rate</div>
+      <div class="val" style="color:var(--warn)" id="kpiFail">-</div>
+      <div class="sub" id="kpiFailCount">Failed: -</div>
+      <div class="kpi-bar"><div class="kpi-fill warn" id="barFail" style="width:0%"></div></div>
+    </div>
+    <div class="kpi">
+      <div class="title">Avg Radio Latency</div>
+      <div class="val" style="color:var(--accent)" id="kpiLatency">-</div>
+      <div class="sub">Mean RTT across windows</div>
+    </div>
+    <div class="kpi purple">
+      <div class="title">Null Telemetry</div>
+      <div class="val" style="color:var(--purple)" id="kpiNulls">-</div>
+      <div class="sub">Missing radio sensor samples</div>
+    </div>
+  </section>
+
+  <section class="grid-wrap">
+    <div class="grid">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>1. Call Drop & Fail Rate Over Time (%)</h2>
+            <p>1-minute time-series trend of dropped and failed call percentages</p>
+          </div>
+          <span class="pill-tag">Time-Series</span>
+        </div>
+        <div class="chart-box">
+          <canvas id="tsChart"></canvas>
+          <div class="empty-msg" id="emptyTs">No time-series data for selected filter</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>2. Call Outcomes by Region</h2>
+            <p>Volume comparison of completed (left axis) vs dropped & failed (right axis)</p>
+          </div>
+          <span class="pill-tag">Regional Breakdown</span>
+        </div>
+        <div class="chart-box">
+          <canvas id="regionChart"></canvas>
+          <div class="empty-msg" id="emptyRegion">No regional data for selected filter</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>3. Cell Radio Health (Latency ms vs RSRP dBm)</h2>
+            <p>Top 12 cells ranked by highest average radio latency and signal strength</p>
+          </div>
+          <span class="pill-tag">RAN Telemetry</span>
+        </div>
+        <div class="chart-box">
+          <canvas id="radioChart"></canvas>
+          <div class="empty-msg" id="emptyRadio">No radio telemetry for selected filter</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>4. Data Quality & Faulty / Alert Cells</h2>
+            <p>Priority cells with missing telemetry, SLA alert windows, or call failures</p>
+          </div>
+          <span class="pill-tag">Incident Triage</span>
+        </div>
+        <div class="chart-box">
+          <canvas id="faultyChart"></canvas>
+          <div class="empty-msg" id="emptyFaulty">No faulty or alert cells in selected scope</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="card table-card">
+    <div class="card-head">
+      <div>
+        <h2>5. Live 1-Minute Window Inspector (Click a Cell to Drill-Down)</h2>
+        <p>Latest cell-minute records sorted by highest drop rate • SLA Threshold: Drop Rate &gt; 20% with ≥ 15 completed calls</p>
+      </div>
+      <span class="pill-tag">Raw Telemetry Stream</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Window (UTC)</th>
+            <th>Cell Tower</th>
+            <th>Region / Tech</th>
+            <th>Attempts</th>
+            <th>Completed</th>
+            <th>Dropped</th>
+            <th>Failed</th>
+            <th>Drop Rate</th>
+            <th>Latency / RSRP</th>
+            <th>SLA Status</th>
+          </tr>
+        </thead>
+        <tbody id="liveTableBody">
+          <tr><td colspan="10" style="text-align:center;color:var(--muted);">Loading records...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <span>Read-Only Serving Layer • Connected to ClickHouse View <code>default.cdr_metrics_final</code></span>
+    <span id="lastUpdated">Last synced: -</span>
+  </footer>
+
+  <script>
+    let charts = {};
+    let allCells = [];
+    let datasetBounds = { min: null, max: null };
+    let refreshTimer = null;
+
+    function fmtNum(val) {
+      if (val === null || val === undefined || isNaN(val)) return '-';
+      return Number(val).toLocaleString('en-US');
+    }
+
+    function toInputDT(chStr) {
+      if (!chStr) return '';
+      return chStr.replace(' ', 'T').slice(0, 16);
+    }
+
+    function setLoading(active) {
+      const bar = document.getElementById('loadingBar');
+      bar.style.width = active ? '75%' : '100%';
+      if (!active) setTimeout(() => { bar.style.width = '0%'; }, 250);
+    }
+
+    function toggleEmpty(id, isEmpty) {
+      document.getElementById(id).style.display = isEmpty ? 'flex' : 'none';
+    }
+
+    function renderChart(id, config) {
+      if (charts[id]) charts[id].destroy();
+      charts[id] = new Chart(document.getElementById(id), config);
+    }
+
+    function drillDownCell(cellId, regionId) {
+      const regSel = document.getElementById('regionSelect');
+      regSel.value = regionId;
+      populateCellOptions(regionId);
+      document.getElementById('cellSelect').value = cellId;
+      loadDashboard();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function populateCellOptions(selectedRegion) {
+      const cellSel = document.getElementById('cellSelect');
+      const prevCell = cellSel.value;
+      cellSel.innerHTML = '<option value="">All Cells</option>';
+      const filtered = selectedRegion ? allCells.filter(c => c.region_id === selectedRegion) : allCells;
+      filtered.forEach(c => {
+        const opt = document.createElement('option');
+        opt.value = c.cell_id;
+        opt.textContent = `${c.cell_id} (${c.region_id} • ${c.technology})`;
+        cellSel.appendChild(opt);
+      });
+      cellSel.value = filtered.some(c => c.cell_id === prevCell) ? prevCell : '';
+    }
+
+    function applyPreset(mode) {
+      document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
+      if (mode === 'all') document.getElementById('presetAll').classList.add('active');
+      if (mode === '15m') document.getElementById('preset15m').classList.add('active');
+      if (mode === '5m') document.getElementById('preset5m').classList.add('active');
+
+      if (!datasetBounds.max || mode === 'all') {
+        document.getElementById('startTime').value = '';
+        document.getElementById('endTime').value = '';
+        loadDashboard();
+        return;
+      }
+
+      const maxDate = new Date(datasetBounds.max.replace(' ', 'T') + 'Z');
+      const mins = mode === '15m' ? 15 : 5;
+      const startDate = new Date(maxDate.getTime() - mins * 60000);
+      document.getElementById('startTime').value = startDate.toISOString().slice(0, 16);
+      document.getElementById('endTime').value = maxDate.toISOString().slice(0, 16);
+      loadDashboard();
+    }
+
+    function toggleAutoRefresh() {
+      const enabled = document.getElementById('autoRefreshToggle').checked;
+      if (refreshTimer) clearInterval(refreshTimer);
+      if (enabled) {
+        refreshTimer = setInterval(() => loadDashboard(true), 5000);
+      }
+    }
+
+    async function initMeta() {
+      try {
+        const h = await fetch('/health').then(r => r.json());
+        const badge = document.getElementById('healthBadge');
+        if (h.clickhouse_connected) {
+          badge.textContent = `Healthy • ${fmtNum(h.total_records)} rows`;
+        } else {
+          badge.textContent = 'ClickHouse Disconnected';
+          badge.classList.add('err');
+          document.getElementById('pulseDot').style.background = '#fb7185';
+        }
+      } catch (e) {}
+
+      const meta = await fetch('/api/filters').then(r => r.json());
+      allCells = meta.cells || [];
+      const regSel = document.getElementById('regionSelect');
+      meta.regions.forEach(r => {
+        const opt = document.createElement('option');
+        opt.value = r; opt.textContent = r;
+        regSel.appendChild(opt);
+      });
+      populateCellOptions('');
+
+      regSel.addEventListener('change', () => {
+        populateCellOptions(regSel.value);
+        loadDashboard();
+      });
+
+      document.getElementById('cellSelect').addEventListener('change', (e) => {
+        const chosen = allCells.find(c => c.cell_id === e.target.value);
+        if (chosen && regSel.value !== chosen.region_id) {
+          regSel.value = chosen.region_id;
+          populateCellOptions(chosen.region_id);
+          document.getElementById('cellSelect').value = chosen.cell_id;
+        }
+        loadDashboard();
+      });
+
+      if (meta.time_range && meta.time_range.min_time) {
+        datasetBounds.min = meta.time_range.min_time;
+        datasetBounds.max = meta.time_range.max_time;
+        document.getElementById('startTime').min = toInputDT(meta.time_range.min_time);
+        document.getElementById('startTime').max = toInputDT(meta.time_range.max_time);
+        document.getElementById('endTime').min = toInputDT(meta.time_range.min_time);
+        document.getElementById('endTime').max = toInputDT(meta.time_range.max_time);
+        document.getElementById('reportRangeBadge').textContent =
+          `Report Period (UTC): ${meta.time_range.min_time}  →  ${meta.time_range.max_time}`;
+      }
+    }
+
+    function resetFilters() {
+      document.getElementById('regionSelect').value = '';
+      populateCellOptions('');
+      document.getElementById('cellSelect').value = '';
+      applyPreset('all');
+    }
+
+    async function loadDashboard(silent = false) {
+      if (!silent) setLoading(true);
+      const params = new URLSearchParams();
+      const region = document.getElementById('regionSelect').value;
+      const cell = document.getElementById('cellSelect').value;
+      const start = document.getElementById('startTime').value;
+      const end = document.getElementById('endTime').value;
+
+      if (region) params.set('region_id', region);
+      if (cell) params.set('cell_id', cell);
+      if (start) params.set('start_time', start + ':00');
+      if (end) params.set('end_time', end + ':59');
+
+      try {
+        const [res, rawRes] = await Promise.all([
+          fetch('/api/dashboard-summary?' + params.toString()),
+          fetch('/api/metrics?' + params.toString() + '&limit=100')
+        ]);
+
+        if (!res.ok) {
+          const err = await res.json();
+          alert('Filter error: ' + (err.detail || res.statusText));
+          return;
+        }
+        const data = await res.json();
+        const rawJson = rawRes.ok ? await rawRes.json() : { data: [] };
+
+        const k = data.kpis;
+        const succPct = Number(k.success_rate_pct ?? 0);
+        const dropPct = Number(k.avg_drop_rate_pct ?? 0);
+        const failPct = Number(k.avg_fail_rate_pct ?? 0);
+
+        document.getElementById('kpiWindows').textContent = fmtNum(k.total_windows ?? 0);
+        document.getElementById('kpiCompleted').textContent = fmtNum(k.total_completed ?? 0);
+        document.getElementById('kpiSuccessRate').textContent = `Success Rate: ${succPct}%`;
+        document.getElementById('barSuccess').style.width = `${Math.min(100, succPct)}%`;
+
+        document.getElementById('kpiDrop').textContent = dropPct + '%';
+        document.getElementById('kpiDropCount').textContent = `Dropped: ${fmtNum(k.total_dropped ?? 0)} calls`;
+        document.getElementById('barDrop').style.width = `${Math.min(100, dropPct * 4)}%`;
+
+        document.getElementById('kpiFail').textContent = failPct + '%';
+        document.getElementById('kpiFailCount').textContent = `Failed: ${fmtNum(k.total_failed ?? 0)} calls`;
+        document.getElementById('barFail').style.width = `${Math.min(100, failPct * 4)}%`;
+
+        document.getElementById('kpiLatency').textContent = (k.avg_latency_ms ?? '-') + ' ms';
+        document.getElementById('kpiNulls').textContent = fmtNum(k.null_telemetry_windows ?? 0);
+
+        const commonOptions = {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          plugins: {
+            legend: { labels: { color: '#cbd5e1', usePointStyle: true, padding: 14 } },
+            tooltip: { backgroundColor: '#0f172a', titleColor: '#f8fafc', bodyColor: '#cbd5e1', borderColor: '#334155', borderWidth: 1 }
+          },
+          scales: {
+            x: { ticks: { color: '#94a3b8' }, grid: { color: 'rgba(51,65,85,0.25)' } },
+            y: { beginAtZero: true, ticks: { color: '#94a3b8' }, grid: { color: 'rgba(51,65,85,0.25)' } }
+          }
+        };
+
+        toggleEmpty('emptyTs', data.timeseries.length === 0);
+        renderChart('tsChart', {
+          type: 'line',
+          data: {
+            labels: data.timeseries.map(d => d.window_start.slice(11, 16)),
+            datasets: [
+              { label: 'Drop Rate (%)', data: data.timeseries.map(d => d.drop_rate_pct), borderColor: '#fb7185', backgroundColor: 'rgba(251,113,133,0.16)', tension: 0.35, fill: true, pointRadius: 3 },
+              { label: 'Fail Rate (%)', data: data.timeseries.map(d => d.fail_rate_pct), borderColor: '#fbbf24', backgroundColor: 'rgba(251,191,36,0.08)', tension: 0.35, pointRadius: 3 }
+            ]
+          },
+          options: commonOptions
+        });
+
+        toggleEmpty('emptyRegion', data.by_region.length === 0);
+        renderChart('regionChart', {
+          type: 'bar',
+          data: {
+            labels: data.by_region.map(d => String(d.reg_name || d.region_id || '')),
+            datasets: [
+              { label: 'Completed', data: data.by_region.map(d => Number(d.total_completed || 0)), backgroundColor: '#34d399', borderRadius: 5, yAxisID: 'y' },
+              { label: 'Dropped', data: data.by_region.map(d => Number(d.total_dropped || 0)), backgroundColor: '#fb7185', borderRadius: 5, yAxisID: 'y1' },
+              { label: 'Failed', data: data.by_region.map(d => Number(d.total_failed || 0)), backgroundColor: '#fbbf24', borderRadius: 5, yAxisID: 'y1' }
+            ]
+          },
+          options: {
+            ...commonOptions,
+            scales: {
+              x: { ticks: { color: '#94a3b8' }, grid: { color: 'rgba(51,65,85,0.25)' } },
+              y: { type: 'linear', position: 'left', beginAtZero: true, title: { display: true, text: 'Completed', color: '#34d399' }, ticks: { color: '#34d399' }, grid: { color: 'rgba(51,65,85,0.25)' } },
+              y1: { type: 'linear', position: 'right', beginAtZero: true, title: { display: true, text: 'Dropped / Failed', color: '#fbbf24' }, ticks: { color: '#fbbf24' }, grid: { drawOnChartArea: false } }
+            }
+          }
+        });
+
+        toggleEmpty('emptyRadio', data.radio_health.length === 0);
+        renderChart('radioChart', {
+          type: 'bar',
+          data: {
+            labels: data.radio_health.map(d => `${d.cell_id} (${d.cell_region} • ${d.tech})`),
+            datasets: [
+              { label: 'Avg Latency (ms)', data: data.radio_health.map(d => d.avg_latency_ms), backgroundColor: '#38bdf8', borderRadius: 5 },
+              { label: 'Abs RSRP (|dBm|)', data: data.radio_health.map(d => d.avg_rsrp_dbm !== null ? Math.abs(d.avg_rsrp_dbm) : null), backgroundColor: '#818cf8', borderRadius: 5 }
+            ]
+          },
+          options: commonOptions
+        });
+
+        toggleEmpty('emptyFaulty', data.faulty_cells.length === 0);
+        renderChart('faultyChart', {
+          type: 'bar',
+          data: {
+            labels: data.faulty_cells.map(d => `${d.cid} (${d.cell_region} • ${d.tech})`),
+            datasets: [
+              { label: 'Null Telemetry Windows', data: data.faulty_cells.map(d => d.missing_telemetry_count), backgroundColor: '#c084fc', borderRadius: 5 },
+              { label: 'Alert Windows', data: data.faulty_cells.map(d => d.alert_windows), backgroundColor: '#fb7185', borderRadius: 5 },
+              { label: 'Dropped + Failed Calls', data: data.faulty_cells.map(d => d.bad_call_count), backgroundColor: '#fbbf24', borderRadius: 5 }
+            ]
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            indexAxis: 'y',
+            interaction: { mode: 'index', intersect: false },
+            plugins: commonOptions.plugins,
+            scales: {
+              x: { beginAtZero: true, ticks: { color: '#94a3b8' }, grid: { color: 'rgba(51,65,85,0.25)' } },
+              y: { ticks: { color: '#94a3b8' }, grid: { color: 'rgba(51,65,85,0.25)' } }
+            }
+          }
+        });
+
+        // Populate Live Inspector Table (sorted by drop_rate_pct desc)
+        const tbody = document.getElementById('liveTableBody');
+        const rows = (rawJson.data || []).sort((a, b) => (b.drop_rate_pct || 0) - (a.drop_rate_pct || 0)).slice(0, 15);
+        if (rows.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);">No records found for active filter</td></tr>';
+        } else {
+          tbody.innerHTML = rows.map(r => {
+            const dr = r.drop_rate_pct !== null ? Number(r.drop_rate_pct) : null;
+            const isCrit = dr !== null && dr > 20 && Number(r.completed_calls) >= 15;
+            const isWarn = !isCrit && dr !== null && dr > 5;
+            const statusHtml = isCrit
+              ? '<span class="status-pill crit">SLA BREACH (&gt;20%)</span>'
+              : isWarn
+                ? '<span class="status-pill warn">ELEVATED</span>'
+                : '<span class="status-pill ok">HEALTHY</span>';
+            const latStr = r.latency_ms !== null ? `${r.latency_ms} ms / ${r.rsrp_dbm} dBm` : '<span style="color:var(--purple)">NULL TELEMETRY</span>';
+            return `
+              <tr onclick="drillDownCell('${r.cell_id}', '${r.region_id}')" title="Click to filter dashboard by ${r.cell_id}">
+                <td><code>${r.window_start}</code></td>
+                <td><strong style="color:var(--accent)">${r.cell_id}</strong></td>
+                <td>${r.region_id} • <span class="tech-tag">${r.technology}</span></td>
+                <td>${fmtNum(r.total_attempts)}</td>
+                <td style="color:var(--ok)">${fmtNum(r.completed_calls)}</td>
+                <td style="color:var(--danger)">${fmtNum(r.dropped_calls)}</td>
+                <td style="color:var(--warn)">${fmtNum(r.failed_calls)}</td>
+                <td><strong>${dr !== null ? dr + '%' : 'N/A'}</strong></td>
+                <td>${latStr}</td>
+                <td>${statusHtml}</td>
+              </tr>
+            `;
+          }).join('');
+        }
+
+        document.getElementById('lastUpdated').textContent = 'Last synced: ' + new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    }
+
+    (async () => {
+      await initMeta();
+      await loadDashboard();
+    })();
+  </script>
+</body>
+</html>
