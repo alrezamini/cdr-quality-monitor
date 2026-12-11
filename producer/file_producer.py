@@ -1,14 +1,22 @@
 import time
 import json
 import os
+import logging
 from confluent_kafka import Producer
 from load_env import *
 
 # --------------------------------------------------------------------
 
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s"
+)
+
 class KafkaFileProducer:
 
     def __init__(self):
+        logging.info("Initializing Kafka Producer")
+        
         self.producer = Producer({
             "bootstrap.servers": BOOTSTRAP_SERVERS,
             "transactional.id": TRANSACTIONAL_ID,
@@ -29,7 +37,9 @@ class KafkaFileProducer:
     def load_checkpoint(self):
         try:
             with open(CHECKPOINT_FILE, "r") as file:
-                return json.load(file)["offset"]
+                offset = json.load(file)["offset"]
+                logging.info(f"resuming from offset: {offset}")
+                return offset
         except FileNotFoundError:
             return 0
         
@@ -47,6 +57,12 @@ class KafkaFileProducer:
         elapsed = time.monotonic() - start_time
         wait_time = max(0, interval - elapsed)
         time.sleep(wait_time)
+
+    def test_hook(self, point):
+        if TEST_HOOK == point:
+            logging.info(f"current file offset: {self.file.tell()}")
+            logging.info(f"test hook activated: {point}")
+            time.sleep(60)
 
     def produce(self):
         interval = BATCH_SIZE / RATE
@@ -81,8 +97,12 @@ class KafkaFileProducer:
                     self.producer.abort_transaction()
                     break
 
+                self.test_hook("before_commit")
                 self.producer.commit_transaction()
+                self.test_hook("after_commit")
+                
                 self.save_checkpoint(self.file.tell())
+                self.test_hook("after_checkpoint")
 
             except Exception:
                 self.producer.abort_transaction()
