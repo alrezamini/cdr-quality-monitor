@@ -55,3 +55,18 @@ bash scripts/check_clickhouse_final.sh dev reconciled
 **داشبورد همیشه باید از `default.cdr_metrics_final` (یا `FINAL`) بخواند.** بدون `FINAL`، ردیف‌های stream و batch تا merge پس‌زمینه کنار هم می‌مانند و عددها بزرگ‌تر و متغیر می‌شوند. هشدارها در view آمادهٔ `default.cdr_alert_windows` هستند.
 
 **قانون Replay:** برای Replay از اول، این سه را **با هم** پاک کنید: Checkpoint Producer، تاپیک Kafka و Checkpoint Spark (Volume `spark-state`). اگر فقط یکی پاک شود، Spark آفست اشتباه می‌خواند یا داده را دوباره نمی‌خواند. جدول ClickHouse می‌تواند بماند، چون نسخه‌دار است و Reconcile بعدی برنده می‌شود.
+
+## API
+
+Read-only REST API in `api/` (Python standard library only). It reads the FINAL views with the `cdr_demo_reader` user.
+Port: `127.0.0.1:${DEMO_API_PORT}` (dev 18000, standard 18001).
+
+```bash
+curl -s http://127.0.0.1:18000/health
+curl -s "http://127.0.0.1:18000/metrics?region=R2&cell=CELL0002&from=2026-01-01T00:05:00Z&to=2026-01-01T00:10:00Z"
+curl -s "http://127.0.0.1:18000/alerts?region=R4"
+```
+
+Filters (all optional): `region`, `cell` (comma separated), `from` (inclusive), `to` (exclusive, ISO-8601 UTC), `limit` (1–10000, default 1000).
+Bad input returns 400; ClickHouse down returns 503 on `/health` and 502 on data endpoints.
+Unit tests: `cd api && python3 -m unittest -v test_app`.

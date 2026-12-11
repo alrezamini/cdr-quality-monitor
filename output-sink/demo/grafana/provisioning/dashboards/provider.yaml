@@ -1,0 +1,9 @@
+# Loads the dashboards in /etc/grafana/dashboards. Edits in the UI are not saved to disk.
+apiVersion: 1
+providers:
+  - name: cdr
+    folder: CDR
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

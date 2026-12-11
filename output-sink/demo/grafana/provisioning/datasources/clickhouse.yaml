@@ -1,0 +1,16 @@
+# Read-only ClickHouse source for the NOC dashboard. The password comes from .env.demo.
+apiVersion: 1
+datasources:
+  - name: ClickHouse
+    uid: clickhouse
+    type: grafana-clickhouse-datasource
+    isDefault: true
+    editable: false
+    jsonData:
+      host: clickhouse
+      port: 8123
+      protocol: http
+      username: cdr_demo_reader
+      defaultDatabase: default
+    secureJsonData:
+      password: $DEMO_READER_PASSWORD

@@ -5,7 +5,7 @@
 set -Eeuo pipefail
 
 clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" \
-    --param_writer_password="$DEMO_WRITER_PASSWORD" --multiquery <<'SQL'
+    --param_writer_password="$DEMO_WRITER_PASSWORD" --param_reader_password="$DEMO_READER_PASSWORD" --multiquery <<'SQL'
 CREATE TABLE IF NOT EXISTS default.cdr_metrics_demo
 (
     cell_id String,
@@ -51,4 +51,13 @@ GRANT SELECT ON system.columns TO cdr_demo_writer;
 GRANT SELECT ON system.databases TO cdr_demo_writer;
 GRANT SELECT ON system.macros TO cdr_demo_writer;
 GRANT SELECT ON system.tables TO cdr_demo_writer;
+
+-- Read-only user for Grafana and the API. Views run with the caller's rights, so it also reads the table.
+CREATE USER IF NOT EXISTS cdr_demo_reader IDENTIFIED WITH sha256_password BY {reader_password:String};
+GRANT SELECT ON default.cdr_metrics_demo TO cdr_demo_reader;
+GRANT SELECT ON default.cdr_metrics_final TO cdr_demo_reader;
+GRANT SELECT ON default.cdr_alert_windows TO cdr_demo_reader;
+GRANT SELECT ON system.databases TO cdr_demo_reader;
+GRANT SELECT ON system.tables TO cdr_demo_reader;
+GRANT SELECT ON system.columns TO cdr_demo_reader;
 SQL

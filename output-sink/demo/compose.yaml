@@ -8,6 +8,7 @@ services:
       CLICKHOUSE_PASSWORD: ${DEMO_ADMIN_PASSWORD:?Set DEMO_ADMIN_PASSWORD in .env.demo}
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
       DEMO_WRITER_PASSWORD: ${DEMO_WRITER_PASSWORD:?Set DEMO_WRITER_PASSWORD in .env.demo}
+      DEMO_READER_PASSWORD: ${DEMO_READER_PASSWORD:?Set DEMO_READER_PASSWORD in .env.demo}
     ports:
       - "127.0.0.1:${DEMO_CLICKHOUSE_PORT:-18123}:8123"
     volumes:
@@ -60,6 +61,51 @@ services:
       retries: 10
       start_period: 30s
     networks: [demo, kafka]
+  # NOC dashboard. Reads only the FINAL views with a read-only ClickHouse user.
+  grafana:
+    image: grafana/grafana:13.0.14
+    restart: unless-stopped
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      GF_PLUGINS_PREINSTALL_SYNC: grafana-clickhouse-datasource@4.23.3
+      GF_SECURITY_ADMIN_PASSWORD: ${DEMO_GRAFANA_PASSWORD:?Set DEMO_GRAFANA_PASSWORD in .env.demo}
+      GF_AUTH_ANONYMOUS_ENABLED: ${DEMO_GRAFANA_ANONYMOUS:-false}
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/cdr-noc.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      DEMO_READER_PASSWORD: ${DEMO_READER_PASSWORD:?Set DEMO_READER_PASSWORD in .env.demo}
+    ports:
+      - "127.0.0.1:${DEMO_GRAFANA_PORT:-13000}:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro
+    healthcheck:
+      test: [CMD-SHELL, "wget -q -O /dev/null http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks: [demo]
+  # Read-only REST API (/health, /metrics, /alerts) over the FINAL views.
+  api:
+    image: cdr-api:0.1.0
+    build:
+      context: ../../api
+    restart: unless-stopped
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: cdr_demo_reader
+      CLICKHOUSE_PASSWORD: ${DEMO_READER_PASSWORD:?Set DEMO_READER_PASSWORD in .env.demo}
+    ports:
+      - "127.0.0.1:${DEMO_API_PORT:-18000}:8000"
+    networks: [demo]
 networks:
   demo:
   kafka:
@@ -68,3 +114,4 @@ networks:
 volumes:
   clickhouse-data:
   spark-state:
+  grafana-data:
