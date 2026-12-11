@@ -1,6 +1,5 @@
 import json
 import time
-
 from confluent_kafka import Consumer, TopicPartition, KafkaError, KafkaException
 from load_env import CHECKPOINT_TOPIC, BOOTSTRAP_SERVERS
 
