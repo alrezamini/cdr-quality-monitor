@@ -1,0 +1,43 @@
+# Runs on every push. No data files and no real secrets are needed.
+# 1. test:  syntax, Compose files and unit tests.
+# 2. image: build the images, then check the API and the alert rule against a real ClickHouse.
+name: ci
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check Bash and Python syntax
+        run: |
+          git ls-files -z '*.sh' | xargs -0 -n1 bash -n
+          git ls-files -z '*.py' | xargs -0 python3 -m py_compile
+      - name: Unit tests of the profiling tools
+        run: PYTHONPATH=ingest-of-kafka python3 -X utf8 -m unittest discover -s tests/unit -t tests -v
+      - name: Unit tests of the API
+        run: python3 -m unittest -v test_app
+        working-directory: api
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the API image
+        run: docker build -t cdr-api:0.1.0 api
+      - name: Smoke test with ClickHouse
+        run: bash scripts/ci_smoke.sh
+      - name: Build the Spark image
+        run: docker build -f output-sink/demo/Dockerfile -t spark-cdr-runtime:4.2.1 .
