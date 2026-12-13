@@ -1,471 +1,539 @@
-# گزارش فنی پروژه Kafka File Producer
+# Kafka CDR Producer: Transactional Batch Processing & Checkpointing
 
-## ۱. معرفی پروژه
+A Python-based data ingestion project that reads telecom Call Detail
+Records (CDRs) from JSONL files and publishes them to Apache Kafka in
+batches.
 
-هدف این پروژه، خواندن رکوردها از فایل‌های JSONL و ارسال دسته‌ای آن‌ها به
-Kafka با استفاده از Producer تراکنشی است. Producer رکوردها را مستقیماً از
-فایل می‌خواند، برای هر رکورد کلید پارتیشن را از فیلد `cell_id` استخراج
-می‌کند و آن‌ها را در Topic مربوط به داده‌ها قرار می‌دهد.
+The project focuses on reliable file-based ingestion, controlled message
+production rates, Kafka transactions, checkpoint-based recovery, and
+crash-recovery testing.
 
-در طراحی پروژه دو روش برای نگهداری Checkpoint پیاده‌سازی شده است:
+## Key Features
 
--   نگهداری Offset در فایل محلی `checkpoint.json` (در این پروژه فایل‌های
-    محیطی با نام‌هایی مانند `dev.json` و `prod.json` مشخص می‌شوند).
--   نگهداری Offset در یک Kafka Topic مجزا و خواندن آخرین Checkpoint توسط
-    Consumer اختصاصی.
+-   **Batch processing:** Reads and produces records in configurable
+    batches.
+-   **Direct file streaming:** Reads records sequentially from a JSONL
+    file instead of loading the entire dataset into memory.
+-   **Byte-offset checkpoints:** Uses `tell()` and `seek()` to save and
+    restore the input file position.
+-   **Two checkpointing strategies:**
+    -   Local checkpointing in a JSON file.
+    -   Transactional checkpointing in a dedicated Kafka topic.
+-   **Kafka transactions:** Commits each batch as a transaction.
+-   **Idempotent producer configuration:** Enables Kafka producer
+    idempotence.
+-   **Rate limiting:** Controls the target production rate through
+    environment variables.
+-   **Docker Compose deployment:** Starts Kafka, creates the required
+    topics, and runs the producer in the intended order.
+-   **Crash-recovery tests:** Simulates failures at different stages of
+    the transaction and checkpoint lifecycle.
 
-همچنین برای بررسی رفتار تراکنش‌ها هنگام توقف ناگهانی Producer، سناریوهای
-مختلفی در نقاط متفاوت چرخه ارسال و ثبت Checkpoint آزمایش شده‌اند.
+## Architecture
 
-## ۲. فایل‌های تنظیمات محیطی
+The project uses Docker Compose to manage three main services:
 
-تنظیمات اجرای پروژه از طریق فایل‌های محیطی نمونه انجام می‌شود:
+1.  **Kafka Broker** -- Receives and stores the produced CDR messages.
+2.  **Create Topic** -- Creates the data topic and checkpoint topic
+    after Kafka becomes available.
+3.  **Producer** -- Reads records from the input JSONL file and
+    publishes them to Kafka.
+
+The producer reads the input dataset directly from a mounted, read-only
+directory. The checkpoint directory is mounted separately so that local
+checkpoint files can survive container recreation.
+
+### Data flow
+
+``` text
+JSONL Input File
+       |
+       v
+Python Producer
+       |
+       |-- Read records sequentially
+       |-- Build batches using BATCH_SIZE
+       |-- Apply RATE limit
+       |
+       v
+Kafka Transaction
+       |
+       |----------------------|
+       v                      v
+   Data Topic           Checkpoint Topic
+                          (Enhanced version)
+```
+
+## Producer Implementations
+
+Two producer implementations are included.
+
+### 1. `file_producer.py` --- Local Checkpointing
+
+This implementation stores the input file's byte offset in a local JSON
+checkpoint file.
+
+Processing flow:
+
+1.  Read the last saved offset from the checkpoint file.
+2.  Use `seek()` to resume reading from that position.
+3.  Begin a Kafka transaction.
+4.  Read records directly from the JSONL file and produce them to the
+    data topic.
+5.  Commit the Kafka transaction.
+6.  Save the new file offset locally.
+
+**Important recovery characteristic:** Kafka commit and local checkpoint
+persistence are two independent operations. If the producer crashes
+after the Kafka transaction commits but before the local checkpoint is
+saved, the same batch can be produced again after restart.
+
+This implementation therefore has **at-least-once delivery behavior**
+and can produce duplicates in that failure window.
+
+### 2. `enhanced_file_producer.py` --- Transactional Checkpointing
+
+This implementation stores checkpoint records in a dedicated Kafka topic
+instead of relying on a local checkpoint file.
+
+Processing flow:
+
+1.  Read the latest committed checkpoint from the checkpoint topic.
+2.  Resume the input file using `seek()`.
+3.  Begin a Kafka transaction.
+4.  Produce the CDR records to the data topic.
+5.  Produce the new checkpoint to the checkpoint topic in the same
+    transaction.
+6.  Commit the transaction.
+
+Because the data records and their checkpoint are committed in the same
+Kafka transaction, they become visible together to consumers configured
+with `isolation.level=read_committed`.
+
+This provides **exactly-once processing semantics within the Kafka
+transaction boundary**, provided the transactional producer, checkpoint
+recovery, and consumers are configured correctly. It does not
+automatically extend exactly-once guarantees to external systems.
+
+## Batch Processing and Rate Limiting
+
+The producer processes the input file sequentially. Records are not
+accumulated in a Python list before being sent to Kafka. A counter
+tracks the number of records produced in the current batch.
+
+This approach avoids retaining complete batches in memory and keeps
+memory usage predictable.
+
+The input file is opened using a context manager, so it is automatically
+closed when the processing scope exits.
+
+The target production rate is controlled by `RATE`, while `BATCH_SIZE`
+determines the number of records in each batch.
+
+The target interval for a batch is calculated as:
+
+``` text
+interval = BATCH_SIZE / RATE
+```
+
+For example, with `BATCH_SIZE=100` and `RATE=100`, the target interval
+is one second per batch.
+
+`RATE` is a target production rate; it does not guarantee that Kafka
+will persist messages at exactly that rate. Actual throughput also
+depends on the broker, disk, network, and producer configuration.
+
+## Kafka Topics
+
+The project uses two topics:
+
+  -----------------------------------------------------------------------
+  Topic                               Purpose
+  ----------------------------------- -----------------------------------
+  Data topic (`TOPIC`)                Stores the CDR records.
+
+  Checkpoint topic                    Stores file-position checkpoints
+  (`CHECKPOINT_TOPIC`)                for the enhanced producer.
+  -----------------------------------------------------------------------
+
+The data topic's partition count and replication factor are
+configurable.
+
+The checkpoint topic is created with:
+
+-   One partition, to keep checkpoint ordering straightforward.
+-   `cleanup.policy=compact`, so Kafka can retain the latest value for a
+    checkpoint key while cleaning up older values.
+
+The `create_topic.sh` script creates the required topics. It uses
+`--if-not-exists` to avoid failing when a topic already exists.
+
+## Configuration
+
+The project separates Development and Production settings into example
+environment files:
 
 -   `.env.dev.example`
 -   `.env.prod.example`
 
-این فایل‌ها پارامترهایی مانند مسیر فایل ورودی، نرخ تولید، اندازه هر
-Batch، آدرس Kafka، نام Topicها، شناسه تراکنش و تنظیمات مربوط به تعداد
-پارتیشن‌ها را مشخص می‌کنند.
+The main configuration variables are:
 
-  ----------------------------------------------------------------------------------
-  پارامتر                 محیط توسعه (dev)             محیط عملیاتی (prod)
-  ----------------------- ---------------------------- -----------------------------
-  `INPUT_FILE`            `datasets/dev/cdr.jsonl`     `datasets/prod/cdr.jsonl`
+  -----------------------------------------------------------------------
+  Variable                            Description
+  ----------------------------------- -----------------------------------
+  `INPUT_FILE`                        Path to the input JSONL file.
 
-  `RATE`                  `100`                        `10000`
+  `RATE`                              Target number of records to produce
+                                      per second.
 
-  `BATCH_SIZE`            `100`                        `10000`
+  `BATCH_SIZE`                        Number of records in each batch.
 
-  `CHECKPOINT_FILE`       `checkpoints/dev.json`       `checkpoints/prod.json`
+  `CHECKPOINT_FILE`                   Local checkpoint file path used by
+                                      `file_producer.py`.
 
-  `BOOTSTRAP_SERVERS`     `kafka:9092`                 `kafka:9092`
+  `BOOTSTRAP_SERVERS`                 Kafka bootstrap server address.
 
-  `TOPIC`                 `cdr-events-dev`             `cdr-events-prod`
+  `TOPIC`                             Data topic name.
 
-  `CHECKPOINT_TOPIC`      `producer-checkpoints-dev`   `producer-checkpoints-prod`
+  `CHECKPOINT_TOPIC`                  Checkpoint topic name used by the
+                                      enhanced producer.
 
-  `TRANSACTIONAL_ID`      `cdr-producer-dev`           `cdr-producer-prod`
+  `TRANSACTIONAL_ID`                  Stable transactional ID for the
+                                      producer.
 
-  `PARTITIONS`            `3`                          `3`
+  `PARTITIONS`                        Number of partitions for the data
+                                      topic.
 
-  `REPLICATION_FACTOR`    `1`                          `1`
+  `REPLICATION_FACTOR`                Replication factor used when
+                                      creating topics.
 
-  `COMMIT_MAX_RETRIES`    `5`                          `5`
-  ----------------------------------------------------------------------------------
+  `COMMIT_MAX_RETRIES`                Maximum number of retry attempts in
+                                      the enhanced commit error handler.
+  -----------------------------------------------------------------------
 
-Topic داده برای ذخیره رکوردهای اصلی استفاده می‌شود. Topic مربوط به
-Checkpoint در نسخه‌ای از Producer که Checkpoint را داخل Kafka نگهداری
-می‌کند، برای ذخیره Offset فایل ورودی به کار می‌رود. Topic مربوط به
-Checkpoint با یک پارتیشن و تنظیم `cleanup.policy=compact` ساخته می‌شود.
+`CHECKPOINT_FILE` is used by the local-checkpoint implementation.
+`CHECKPOINT_TOPIC` is used by the enhanced Kafka-based checkpoint
+implementation.
 
-## ۳. ساختار Docker Compose و ترتیب راه‌اندازی
+The example environment files contain sample configuration. Adjust file
+paths, topic names, rates, and other values to match your environment.
 
-در Docker Compose سه سرویس اصلی تعریف شده است:
+## Getting Started
 
-### ۳.۱. `kafka`
+### Prerequisites
 
-این سرویس از تصویر `apache/kafka:4.1.1` استفاده می‌کند و Broker کافکا را
-اجرا می‌کند. در پیکربندی فعلی، نقش Broker و Controller روی یک Node قرار
-گرفته‌اند. برای دسترسی داخلی سرویس‌های Docker از آدرس `kafka:9092` و برای
-دسترسی از میزبان از Listener خارجی روی پورت `9094` استفاده می‌شود.
+-   Docker
+-   Docker Compose (Compose v2)
+-   The project source code and input JSONL dataset
 
-سرویس Kafka دارای Healthcheck است تا آماده‌بودن Broker بررسی شود.
+You do not need to install Kafka or the Python dependencies directly on
+your host when using the Docker Compose setup.
 
-### ۳.۲. `create-topic`
-
-این سرویس اسکریپت `create_topic.sh` را اجرا می‌کند و Topicهای داده و
-Checkpoint را ایجاد می‌کند. این سرویس به `kafka` وابسته است و تنها پس از
-Healthy شدن Broker اجرا می‌شود.
-
-Topic داده با تعداد پارتیشن و Replication Factor مشخص‌شده در فایل محیطی
-ساخته می‌شود. Topic مربوط به Checkpoint با یک پارتیشن و سیاست فشرده‌سازی
-`compact` ایجاد می‌شود.
-
-### ۳.۳. `producer`
-
-این سرویس Image مربوط به Producer را از Dockerfile داخل مسیر `producer/`
-می‌سازد و برنامه ارسال رکوردها را اجرا می‌کند. فایل‌های Dataset به‌صورت
-Read-Only در اختیار Container قرار می‌گیرند و مسیر Checkpoint به‌صورت
-Volume متصل می‌شود.
-
-Producer به سرویس `create-topic` وابسته است و تنها پس از پایان
-موفقیت‌آمیز ساخت Topicها اجرا می‌شود.
-
-### ترتیب اجرا
-
-ترتیب راه‌اندازی سرویس‌ها به این صورت است:
-
-1.  ابتدا سرویس `kafka` اجرا می‌شود و Healthcheck آماده‌بودن Broker را
-    تأیید می‌کند.
-2.  پس از Healthy شدن Kafka، سرویس `create-topic` اجرا می‌شود و Topicهای
-    موردنیاز را می‌سازد.
-3.  پس از پایان موفقیت‌آمیز `create-topic`، سرویس `producer` اجرا می‌شود و
-    ارسال رکوردها را آغاز می‌کند.
-
-بنابراین Producer قبل از آماده‌شدن Broker و ایجاد Topicهای موردنیاز شروع
-به کار نمی‌کند.
-
-## ۴. آماده‌سازی Dataset و روش خواندن رکوردها
-
-فایل‌های Dataset اولیه با فرمت فشرده GZIP در اختیار بودند. این فایل‌ها از
-حالت فشرده خارج و به فرمت JSONL تبدیل شدند. در JSONL هر خط شامل یک رکورد
-JSON مستقل است.
-
-استفاده از JSONL برای این پروژه امکان خواندن ترتیبی رکوردها و مدیریت
-Offset برحسب موقعیت بایتی فایل را فراهم می‌کند. فایل در حالت باینری
-(`rb`) باز می‌شود و برای بازیابی موقعیت خواندن از `seek()` استفاده می‌شود.
-
-### خواندن دسته‌ای بدون نگهداری Batch در حافظه
-
-رکوردها مستقیماً از فایل و با `readline()` خوانده می‌شوند. Producer برای
-تکمیل هر Batch، رکوردها را یکی‌یکی از فایل دریافت و به Kafka ارسال می‌کند.
-
-رکوردهای یک Batch در یک لیست یا ساختار تجمیعی در حافظه ذخیره نمی‌شوند. در
-نتیجه، برنامه برای تشکیل Batch نیازی به بارگذاری تمام رکوردهای آن در یک
-لیست ندارد و مصرف حافظه ناشی از نگهداری نسخه جداگانه Batch کاهش می‌یابد.
-
-پس از خواندن هر رکورد، مقدار `cell_id` به‌عنوان Kafka message key استفاده
-می‌شود. مقدار رکورد نیز بدون تبدیل مجدد، به‌عنوان message value ارسال
-می‌شود.
-
-## ۵. پیاده‌سازی‌های Producer
-
-در مسیر `producer/` دو پیاده‌سازی اصلی وجود دارد.
-
-### ۵.۱. `file_producer.py`
-
-این پیاده‌سازی Offset فایل ورودی را در یک فایل محلی JSON ذخیره می‌کند.
-مسیر این فایل از طریق متغیر `CHECKPOINT_FILE` مشخص می‌شود.
-
-چرخه اجرای هر Batch به‌صورت زیر است:
-
-1.  آغاز تراکنش با `begin_transaction()`.
-2.  خواندن حداکثر `BATCH_SIZE` رکورد از فایل.
-3.  ارسال رکوردها به Topic داده.
-4.  ثبت Offset فعلی فایل پس از خواندن Batch.
-5.  Commit کردن تراکنش Kafka با `commit_transaction()`.
-6.  ذخیره Offset در فایل Checkpoint محلی.
-
-در این روش، پیام‌های داده در تراکنش Kafka قرار می‌گیرند، اما فایل
-Checkpoint خارج از تراکنش Kafka و پس از Commit موفق نوشته می‌شود.
-بنابراین Commit شدن پیام‌ها و ثبت Offset محلی دو عملیات جداگانه هستند.
-
-برای کاهش احتمال خراب‌شدن فایل Checkpoint هنگام نوشتن، ابتدا اطلاعات در
-فایل موقت نوشته و پس از Flush و `fsync` با `os.replace()` جایگزین فایل
-اصلی می‌شود.
-
-### ۵.۲. `enhanced_file_producer.py`
-
-در این پیاده‌سازی، Offset فایل ورودی به‌جای ذخیره در فایل محلی، به‌عنوان یک
-پیام در Topic اختصاصی Checkpoint ذخیره می‌شود.
-
-چرخه هر Batch به این صورت است:
-
-1.  آغاز تراکنش Kafka.
-2.  خواندن و ارسال رکوردهای Batch به Topic داده.
-3.  تولید پیام Checkpoint شامل Offset فعلی فایل و ارسال آن به
-    `CHECKPOINT_TOPIC`.
-4.  Commit کردن تراکنش از طریق `KafkaErrorHandler`.
-
-در این روش، پیام‌های داده و پیام Checkpoint در یک تراکنش Kafka قرار
-می‌گیرند. در نتیجه، ثبت پیام‌های داده و ثبت Offset در Topic مربوط به
-Checkpoint به‌صورت اتمیک انجام می‌شود؛ یعنی هر دو با هم Commit می‌شوند یا
-تراکنش آن‌ها موفق نخواهد شد.
-
-این پیاده‌سازی از کلاس `KafkaErrorHandler` برای مدیریت خطاهای Commit و
-Abort استفاده می‌کند. این کلاس خطاهای قابل Retry و خطاهایی را که نیازمند
-Abort تراکنش هستند مدیریت می‌کند و تعداد تلاش‌های Commit از طریق
-`COMMIT_MAX_RETRIES` قابل تنظیم است.
-
-### ۵.۳. تفاوت دو روش Checkpoint
-
-  ویژگی                          `file_producer.py`       `enhanced_file_producer.py`
-  ------------------------------ ------------------------ ----------------------------------
-  محل ذخیره Checkpoint           فایل JSON محلی           Kafka Topic
-  نام Topic داده                 از `TOPIC`               از `TOPIC`
-  محل ثبت Offset                 پس از Commit تراکنش      داخل همان تراکنش
-  اتمیک بودن داده و Checkpoint   خیر                      بله، در محدوده تراکنش Kafka
-  بازیابی Offset                 خواندن فایل محلی         خواندن Topic با Consumer اختصاصی
-  مدیریت خطا                     مدیریت در خود Producer   کلاس `KafkaErrorHandler`
-
-## ۶. بازیابی Checkpoint از Kafka
-
-فایل `checkpoint_consumer.py` شامل کلاس `KafkaCheckpointConsumer` است.
-این Consumer برای خواندن Offset ذخیره‌شده در Topic مربوط به Checkpoint
-استفاده می‌شود.
-
-این Consumer با تنظیم `isolation.level=read_committed` فقط پیام‌های متعلق
-به تراکنش‌های Commit‌شده را می‌خواند. در نتیجه، Checkpoint مربوط به
-تراکنش‌های باز یا Abort‌شده مبنای بازیابی قرار نمی‌گیرد.
-
-Consumer پارتیشن صفر Topic مربوط به Checkpoint را می‌خواند و آخرین Offset
-ثبت‌شده را به Producer برمی‌گرداند. سپس Producer فایل ورودی را با `seek()`
-به همان موقعیت بایتی منتقل می‌کند و ادامه خواندن را از آن نقطه انجام
-می‌دهد.
-
-## ۷. آزمایش بازیابی تراکنش‌ها
-
-برای بررسی رفتار تراکنش Kafka در زمان Crash، در `file_producer.py` سه
-نقطه آزمایشی تعریف شده است:
-
--   `before_commit`: پس از ارسال Batch و پیش از اجرای Commit.
--   `after_commit`: پس از Commit موفق و پیش از ذخیره Checkpoint محلی.
--   `after_checkpoint`: پس از Commit موفق و ذخیره Checkpoint محلی.
-
-با تنظیم متغیر `TEST_HOOK`، Producer در نقطه انتخاب‌شده به مدت ۶۰ ثانیه
-متوقف می‌شود. در این فاصله می‌توان Container را با `SIGKILL` متوقف کرد تا
-Crash ناگهانی شبیه‌سازی شود.
-
-برای مشاهده نتیجه آزمایش‌ها دو Consumer مستقل وجود دارد:
-
--   `read_commited_consumer.py`: با `isolation.level=read_committed`
-    پیام‌های Commit‌شده را می‌خواند و تعداد کل رکوردها، شناسه‌های یکتا و
-    رکوردهای تکراری را گزارش می‌کند.
--   `read_uncommited_consumer.py`: با `isolation.level=read_uncommitted`
-    پیام‌ها را بدون محدودشدن به تراکنش‌های Commit‌شده می‌خواند و تعداد
-    رکوردهای دریافت‌شده را گزارش می‌کند.
-
-هر دو Consumer آزمایشی به Topic محیط توسعه یعنی `cdr-events-dev` متصل
-می‌شوند. برای اجرای معتبر آزمایش، Topic در ابتدای سناریوی مربوطه خالی
-بوده است و Consumerها با `auto.offset.reset=earliest` از ابتدای داده‌های
-قابل مشاهده شروع به خواندن می‌کنند.
-
-### ۷.۱. آزمایش اول: توقف در `before_commit`
-
-**هدف:** بررسی وضعیت پیام‌هایی که ارسال شده‌اند، اما تراکنش آن‌ها هنوز
-Commit نشده است.
-
-**مراحل اجرا:**
-
-1.  اطمینان از خالی بودن Topic داده در محیط توسعه.
-2.  اجرای Producer با Hook مربوط به `before_commit`.
-3.  توقف Producer پس از رسیدن به Hook و پیش از Commit تراکنش.
-4.  مشاهده پیام‌ها با Consumerهای `read_committed` و `read_uncommitted`.
-
-**دستور اجرا:**
+### 1. Clone the repository
 
 ``` bash
-ENV_FILE=.env.dev.example TEST_HOOK=before_commit docker compose up -d
+git clone https://github.com/alrezamini/cdr-quality-monitor.git
+cd cdr-quality-monitor
 ```
 
-پس از مشاهده پیام فعال‌شدن Hook در لاگ Producer، Container با دستور زیر
-متوقف شد:
+### 2. Prepare the input dataset
+
+Place the JSONL input file in the corresponding dataset directory and
+make sure that `INPUT_FILE` in the selected environment file points to
+the correct path.
+
+The input data is expected to be JSON Lines: each line contains one
+independent JSON record.
+
+The original input datasets were provided as GZIP files and extracted to
+JSONL. This makes sequential reading and byte-offset checkpointing with
+`tell()` and `seek()` straightforward.
+
+**Important:** Keep the input file unchanged while a producer is running
+or when resuming from a saved byte offset. Changing the file contents
+can invalidate the saved checkpoint position.
+
+### 3. Configure the environment
+
+For Development, review:
+
+``` bash
+.env.dev.example
+```
+
+For Production, review:
+
+``` bash
+.env.prod.example
+```
+
+Update the values if your dataset paths or desired settings differ.
+
+### 4. Start the Development environment
+
+``` bash
+ENV_FILE=.env.dev.example docker compose up -d
+```
+
+### 5. Start the Production environment
+
+``` bash
+ENV_FILE=.env.prod.example docker compose up -d
+```
+
+Docker Compose starts the Kafka broker, waits for it to become
+available, runs the topic-creation service, and then starts the
+producer.
+
+### 6. Check service logs
+
+``` bash
+docker compose logs -f kafka
+docker compose logs -f create-topic
+docker compose logs -f producer
+```
+
+### 7. Stop the services
+
+``` bash
+docker compose down
+```
+
+This stops and removes the Compose containers and network. Check your
+volume configuration before removing any persistent data.
+
+## Transaction and Recovery Testing
+
+The project includes crash-recovery test hooks in `file_producer.py`.
+They allow the producer to pause at specific points so that the
+container can be terminated with `SIGKILL`.
+
+The three hooks are:
+
+  -----------------------------------------------------------------------
+  Hook                                Failure point
+  ----------------------------------- -----------------------------------
+  `before_commit`                     After producing a batch, before
+                                      committing the Kafka transaction.
+
+  `after_commit`                      After a successful Kafka commit,
+                                      before saving the local checkpoint.
+
+  `after_checkpoint`                  After the Kafka commit and local
+                                      checkpoint save.
+  -----------------------------------------------------------------------
+
+The recovery test consumers are located in:
+
+``` text
+producer/transaction_recovery_test/
+```
+
+They use different isolation levels:
+
+-   `read_committed`: Reads only committed transactional messages.
+-   `read_uncommitted`: Can also observe messages from open or
+    uncommitted transactions.
+
+The consumers inspect record counts and `event_id` values to help
+identify duplicate records.
+
+### Test 1: Crash before commit
+
+Start the Development producer with the `before_commit` hook:
+
+``` bash
+ENV_FILE=.env.dev.example TEST_HOOK=before_commit docker compose up -d producer
+```
+
+After the hook appears in the producer logs, terminate the container:
 
 ``` bash
 docker compose kill -s SIGKILL producer
 ```
 
-**نتایج مشاهده‌شده:**
+**Observed result in the documented test:**
 
-  Consumer                         تعداد رکورد مشاهده‌شده
-  ------------------------------ -----------------------
-  `read_committed`                                     0
-  اجرای اول `read_uncommitted`                         0
-  اجرای دوم `read_uncommitted`                       100
+-   `read_committed` observed **0 records**.
+-   `read_uncommitted` observed **100 records**.
 
-در این آزمایش، Consumer از نوع `read_committed` هیچ رکوردی دریافت نکرد.
-در اجرای دوم Consumer از نوع `read_uncommitted` تعداد ۱۰۰ رکورد مشاهده
-شد.
+This demonstrates that records from the uncommitted transaction were not
+visible to the `read_committed` consumer, while they were observable by
+the `read_uncommitted` consumer in this test.
 
-**برداشت از نتیجه:**
+### Test 2: Crash after commit, before local checkpoint
 
-در زمان توقف Producer، تراکنش هنوز Commit نشده بود. بنابراین رکوردهای آن
-برای Consumer با سطح دسترسی `read_committed` قابل مشاهده نبودند. مشاهده
-۱۰۰ رکورد در اجرای دوم `read_uncommitted` نشان داد که این سطح دسترسی
-می‌تواند رکوردهای مربوط به تراکنش Commit‌نشده را نیز مشاهده کند.
-
-### ۷.۲. آزمایش دوم: توقف در `after_commit`
-
-**هدف:** بررسی وضعیت زمانی که Kafka تراکنش را Commit کرده، اما
-Checkpoint محلی هنوز ذخیره نشده است.
-
-**مراحل اجرا:**
-
-1.  اجرای Producer با Hook مربوط به `after_commit`.
-2.  انتظار تا ثبت پیام فعال‌شدن Hook در لاگ.
-3.  توقف ناگهانی Producer پیش از ذخیره Checkpoint.
-4.  خواندن پیام‌های موجود با Consumerها.
-5.  اجرای مجدد Producer با همان فایل ورودی و Checkpoint قبلی.
-6.  بررسی رکوردهای تکراری پس از اجرای مجدد.
-
-**دستور اجرا:**
+Start the producer with the `after_commit` hook:
 
 ``` bash
-ENV_FILE=.env.dev.example TEST_HOOK=after_commit docker compose up -d
+ENV_FILE=.env.dev.example TEST_HOOK=after_commit docker compose up -d producer
 ```
 
-پس از رسیدن Producer به Hook:
+After the hook appears in the logs, terminate the container:
 
 ``` bash
 docker compose kill -s SIGKILL producer
 ```
 
-**نتایج پس از اجرای اول:**
+**Before restarting the producer:**
 
-  Consumer                تعداد رکورد مشاهده‌شده
-  --------------------- -----------------------
-  `read_committed`                          100
-  تعداد شناسه‌های یکتا                       100
-  تعداد رکورد تکراری                          0
-  `read_uncommitted`                        100
+-   `read_committed` observed **100 records**.
+-   **100 unique `event_id` values** were found.
+-   **0 duplicates** were present at that point.
 
-پس از توقف Producer، برنامه دوباره با همان Checkpoint قبلی اجرا شد. چون
-Checkpoint محلی هنوز به‌روزرسانی نشده بود، Producer همان Batch قبلی را
-مجدداً از فایل خواند و ارسال کرد.
+At this stage, the Kafka transaction had committed successfully, but
+the local checkpoint had not yet been updated.
 
-**نتایج پس از اجرای مجدد:**
+**After restarting the producer:**
 
-  شاخص                                                  مقدار
-  --------------------------------------------------- -------
-  تعداد کل رکوردهای قابل مشاهده با `read_committed`       200
-  تعداد `event_id` یکتا                                   100
-  تعداد رکورد تکراری                                      100
+Because the local checkpoint still contained the previous file offset,
+the producer resumed from that old position and sent the same 100-record
+batch to Kafka again. As a result, **100 duplicate records were added**.
+The recovery consumer detected repeated `event_id` values.
 
-**برداشت از نتیجه:**
+This test demonstrates that a crash between the Kafka transaction commit
+and local checkpoint persistence can cause the same batch to be
+reprocessed after restart. Kafka producer idempotence does not prevent
+this application-level duplication because the producer is replaying
+the records from the input file.
 
-تراکنش اول با موفقیت در Kafka Commit شده بود، اما برنامه پیش از ذخیره
-Checkpoint محلی متوقف شد. در اجرای مجدد، Producer از Offset قدیمی ادامه
-داد و همان ۱۰۰ رکورد را دوباره ارسال کرد.
+### Test 3: Crash after checkpoint save
 
-این آزمایش نشان می‌دهد که در روش ذخیره Checkpoint محلی، Commit شدن پیام‌ها
-در Kafka و ذخیره Offset در فایل محلی یک عملیات اتمیک مشترک نیستند.
-بنابراین در فاصله بین این دو عملیات، امکان ارسال مجدد رکوردهای Commit‌شده
-وجود دارد.
-
-فعال‌بودن `enable.idempotence` مانع این نوع تکرار ناشی از اجرای مجدد
-برنامه نمی‌شود؛ زیرا این تکرار در سطح منطق برنامه و پس از شروع مجدد
-Producer اتفاق می‌افتد.
-
-### ۷.۳. آزمایش سوم: توقف در `after_checkpoint`
-
-**هدف:** بررسی بازیابی پس از حالتی که هم تراکنش Kafka با موفقیت Commit
-شده و هم Checkpoint محلی ذخیره شده است.
-
-**مراحل اجرا:**
-
-1.  اجرای Producer با Hook مربوط به `after_checkpoint`.
-2.  انتظار تا فعال‌شدن Hook.
-3.  توقف ناگهانی Producer.
-4.  بررسی فایل Checkpoint محلی.
-5.  اجرای مجدد Producer بدون Hook و بررسی Offset بازیابی‌شده.
-
-**دستور اجرا:**
+Start the producer with the `after_checkpoint` hook:
 
 ``` bash
 ENV_FILE=.env.dev.example TEST_HOOK=after_checkpoint docker compose up -d producer
 ```
 
-پس از مشاهده فعال‌شدن Hook، Producer متوقف شد:
+After the hook appears in the logs, terminate the container:
 
 ``` bash
 docker compose kill -s SIGKILL producer
 ```
 
-**محتوای فایل Checkpoint پس از توقف:**
-
-``` json
-{"offset": 18293}
-```
-
-سپس Producer بدون Hook اجرا شد:
+Restart the producer without a test hook:
 
 ``` bash
 ENV_FILE=.env.dev.example docker compose up -d producer
 ```
 
-**بخش مرتبط از لاگ اجرای مجدد:**
+**Observed result in the documented test:**
+
+The producer restored the byte offset:
 
 ``` text
-Initializing Kafka Producer
-resuming from offset: 18293
+18293
 ```
 
-**نتیجه مشاهده‌شده:**
+The log reported that it was resuming from this offset. This confirmed
+that the local checkpoint was successfully recovered and that the
+producer could continue reading from the saved file position.
 
-Producer مقدار Offset برابر با `18293` را از فایل Checkpoint خواند و
-اجرای خود را از همان موقعیت بایتی ادامه داد؛ بنابراین Batch قبلی از
-ابتدای فایل دوباره خوانده نشد.
+The report also records 10,100 visible records after the subsequent run,
+including the 100 records duplicated by the earlier `after_commit` test.
+That duplicate count belongs to the accumulated test data, not to the
+`after_checkpoint` hook itself.
 
-**محدودیت نتیجه این آزمایش:**
+## Important Implementation Details
 
-در اجرای ثبت‌شده، بازیابی Offset از فایل Checkpoint تأیید شد؛ اما شمارش
-نهایی رکوردها با Consumer پس از اجرای مجدد در اطلاعات ثبت‌شده وجود ندارد.
-بنابراین از این آزمایش به‌تنهایی نمی‌توان تعداد نهایی رکوردهای تکراری را
-به‌صورت قطعی اعلام کرد.
+### Kafka transactions
 
-## ۸. جمع‌بندی آزمایش‌ها
+Each batch is produced inside a Kafka transaction:
 
-  -----------------------------------------------------------------------------
-  سناریو               وضعیت تراکنش      وضعیت Checkpoint  نتیجه اصلی
-                       هنگام توقف                          
-  -------------------- ----------------- ----------------- --------------------
-  `before_commit`      هنوز Commit نشده  به‌روزرسانی نشده   `read_committed`
-                                                           تعداد صفر رکورد دید؛
-                                                           در اجرای دوم
-                                                           `read_uncommitted`
-                                                           تعداد ۱۰۰ رکورد
-                                                           مشاهده کرد.
+1.  `begin_transaction()`
+2.  Produce the batch records.
+3.  `commit_transaction()`
+4.  Abort the transaction when an abort is required.
 
-  `after_commit`       Commit شده        هنوز به‌روزرسانی   پس از اجرای مجدد،
-                                         نشده              Batch دوباره ارسال
-                                                           شد و ۱۰۰ رکورد
-                                                           تکراری مشاهده شد.
+The producer uses a stable `TRANSACTIONAL_ID` and enables idempotence.
+The `produce()` method is asynchronous: successful invocation means the
+message was accepted into the producer's local queue, not necessarily
+committed by the broker. The transaction commit is the operation that
+finalizes the batch.
 
-  `after_checkpoint`   Commit شده        ذخیره شده         Producer در اجرای
-                                                           مجدد Offset برابر
-                                                           `18293` را بازیابی
-                                                           کرد؛ شمارش نهایی
-                                                           Consumer ثبت نشده
-                                                           است.
-  -----------------------------------------------------------------------------
+### Commit error handling
 
-نتایج دو آزمایش اول تفاوت رفتار Consumerهای `read_committed` و
-`read_uncommitted` و همچنین فاصله حساس بین Commit تراکنش و ثبت
-Checkpoint محلی را نشان می‌دهد.
+The enhanced producer includes a `KafkaErrorHandler` to handle
+transaction commit errors.
 
-در روش `file_producer.py`، چون Checkpoint خارج از تراکنش Kafka ذخیره
-می‌شود، ممکن است پس از Commit موفق و پیش از ذخیره Checkpoint، برنامه
-متوقف شود و در اجرای بعدی همان Batch را مجدداً ارسال کند.
+It distinguishes between:
 
-در مقابل، روش `enhanced_file_producer.py` پیام Checkpoint را در همان
-تراکنش پیام‌های داده قرار می‌دهد. به این ترتیب، ذخیره داده و Offset در
-Kafka به‌صورت اتمیک انجام می‌شود و Consumer بازیابی نیز فقط Checkpointهای
-Commit‌شده را می‌خواند.
+-   **Abort-required errors:** Abort the transaction and propagate the
+    error.
+-   **Retriable errors:** Wait and retry the commit.
+-   **Non-retriable errors:** Propagate the error.
 
-## ۹. فایل‌ها و اجزای مهم پروژه
+`COMMIT_MAX_RETRIES` limits the number of attempts. If all attempts are
+exhausted, the handler raises a `TimeoutError` instead of retrying
+indefinitely.
 
-  ------------------------------------------------------------------------------------------------------
-  مسیر                                                               کاربرد
-  ------------------------------------------------------------------ -----------------------------------
-  `docker-compose.yml`                                               تعریف سرویس‌های Kafka، ساخت Topic و
-                                                                     Producer
+### Checkpoint recovery
 
-  `create_topic.sh`                                                  ایجاد Topic داده و Topic مربوط به
-                                                                     Checkpoint
+The input file is opened in binary mode so that saved offsets represent
+byte positions. The producer uses:
 
-  `.env.dev.example`                                                 تنظیمات نمونه محیط توسعه
+-   `tell()` to obtain the current byte position.
+-   `seek()` to resume from a saved byte position.
 
-  `.env.prod.example`                                                تنظیمات نمونه محیط عملیاتی
+The enhanced checkpoint consumer reads the checkpoint topic with
+`isolation.level=read_committed`, so it does not use checkpoints from
+uncommitted transactions.
 
-  `producer/file_producer.py`                                        Producer با ذخیره Checkpoint در
-                                                                     فایل محلی
+## Project Structure
 
-  `producer/enhanced_file_producer.py`                               Producer با ذخیره Checkpoint در
-                                                                     Kafka
+The main project components are:
 
-  `producer/checkpoint_consumer.py`                                  خواندن آخرین Checkpoint از Kafka
+``` text
+.
+├── docker-compose.yml
+├── create_topic.sh
+├── .env.dev.example
+├── .env.prod.example
+└── producer/
+    ├── Dockerfile
+    ├── requirements.txt
+    ├── load_env.py
+    ├── file_producer.py
+    ├── enhanced_file_producer.py
+    ├── checkpoint_consumer.py
+    ├── checkpoints/
+    ├── datasets/
+    │   ├── dev/
+    │   └── prod/
+    └── transaction_recovery_test/
+        ├── read_commited_consumer.py
+        └── read_uncommited_consumer.py
+```
 
-  `producer/error_handler/error_handler.py`                          مدیریت خطاهای Commit و Abort در
-                                                                     نسخه Enhanced
+## Notes and Limitations
 
-  `producer/transaction_recovery_test/read_commited_consumer.py`     مشاهده پیام‌های Commit‌شده و شمارش
-                                                                     رکوردهای تکراری
+-   The local checkpoint implementation can resend a batch if the
+    producer crashes after Kafka commit but before the checkpoint is
+    saved.
+-   Kafka producer idempotence does not eliminate duplicates caused by
+    restarting the application from an outdated file checkpoint.
+-   The enhanced implementation coordinates data records and checkpoint
+    records in one Kafka transaction. Its exactly-once guarantee is
+    limited to the Kafka transaction boundary.
+-   Consumers that need to ignore uncommitted transactional records
+    should use `isolation.level=read_committed`.
+-   The input file must remain stable when byte-offset checkpoints are
+    used.
+-   `RATE` controls the target production rate; actual broker throughput
+    must be measured in the target environment.
 
-  `producer/transaction_recovery_test/read_uncommited_consumer.py`   مشاهده پیام‌ها با سطح دسترسی
-                                                                     `read_uncommitted`
+## Technologies
 
-  `producer/datasets/`                                               فایل‌های ورودی JSONL
+-   Python
+-   Apache Kafka
+-   `confluent-kafka-python`
+-   Docker
+-   Docker Compose
+-   Bash
+-   JSONL
 
-  `producer/checkpoints/`                                            فایل‌های Checkpoint محلی
-  ------------------------------------------------------------------------------------------------------
+## Author
+
+**Alireza Amini Jezeh**
+
+-   GitHub: [@alrezamini](https://github.com/alrezamini)
