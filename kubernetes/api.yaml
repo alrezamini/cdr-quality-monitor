@@ -1,0 +1,56 @@
+# The read-only CDR API: two replicas behind one NodePort.
+# The ConfigMap and Secret "cdr-api" are created by deploy.sh, so no password is stored in Git.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cdr-api
+  labels: {app: cdr-api}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: cdr-api}
+  template:
+    metadata:
+      labels: {app: cdr-api}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: api
+          image: cdr-api:0.1.0
+          # The image is imported by deploy.sh, there is no registry.
+          imagePullPolicy: Never
+          envFrom:
+            - configMapRef: {name: cdr-api}
+            - secretRef: {name: cdr-api}
+          ports:
+            - {name: http, containerPort: 8000}
+          # Not ready while ClickHouse is down, but not restarted for it.
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 4
+          livenessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cdr-api
+spec:
+  type: NodePort
+  selector: {app: cdr-api}
+  ports:
+    - {name: http, port: 80, targetPort: http, nodePort: 30080}

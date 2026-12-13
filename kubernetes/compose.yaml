@@ -1,0 +1,29 @@
+# One-node Kubernetes (k3s) in a container, on the same Docker network as the demo ClickHouse.
+# Started by kubernetes/deploy.sh, which sets DEMO_NETWORK.
+name: cdr-kubernetes
+services:
+  k3s:
+    image: rancher/k3s:v1.37.3-k3s1
+    hostname: k3s
+    # The API needs none of the disabled add-ons, so their images are not downloaded.
+    command: server --disable=coredns,traefik,servicelb,metrics-server,local-storage --disable-helm-controller
+    privileged: true
+    restart: unless-stopped
+    tmpfs: [/run, /var/run]
+    ports:
+      # Only the API NodePort. The Kubernetes control port (6443) stays inside the container.
+      - "127.0.0.1:${K8S_API_PORT:-30080}:30080"
+    volumes:
+      - k3s-data:/var/lib/rancher/k3s
+    healthcheck:
+      test: [CMD-SHELL, "kubectl get nodes | grep -q ' Ready '"]
+      interval: 5s
+      timeout: 10s
+      retries: 36
+    networks: [demo]
+networks:
+  demo:
+    external: true
+    name: ${DEMO_NETWORK:?Use kubernetes/deploy.sh}
+volumes:
+  k3s-data:
