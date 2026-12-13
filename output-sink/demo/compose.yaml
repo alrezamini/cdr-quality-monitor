@@ -78,7 +78,7 @@ services:
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_RENDERING_SERVER_URL: http://renderer:8081/render
       GF_RENDERING_CALLBACK_URL: http://grafana:3000/
-      GF_RENDERING_RENDERER_TOKEN: ${DEMO_RENDERER_TOKEN:?Set DEMO_RENDERER_TOKEN in .env.demo}
+      GF_RENDERING_RENDERER_TOKEN: ${DEMO_RENDERER_TOKEN:-cdr-demo-renderer}
       DEMO_READER_PASSWORD: ${DEMO_READER_PASSWORD:?Set DEMO_READER_PASSWORD in .env.demo}
     ports:
       - "127.0.0.1:${DEMO_GRAFANA_PORT:-13000}:3000"
@@ -94,12 +94,13 @@ services:
       start_period: 30s
     networks: [demo]
   # Renders dashboard PNGs for orchestration/steps.sh. Internal network only; starts with --profile evidence.
+  # Its port is not published, so one default token for everyone is enough.
   renderer:
     image: grafana/grafana-image-renderer:v5.12.14
     profiles: [evidence]
     restart: unless-stopped
     environment:
-      AUTH_TOKEN: ${DEMO_RENDERER_TOKEN:?Set DEMO_RENDERER_TOKEN in .env.demo}
+      AUTH_TOKEN: ${DEMO_RENDERER_TOKEN:-cdr-demo-renderer}
     networks: [demo]
   # Read-only REST API (/health, /metrics, /alerts) over the FINAL views.
   api:
