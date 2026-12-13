@@ -1,0 +1,36 @@
+# Airflow in one container (standalone mode). It drives the demo stack through the Docker socket.
+# Run from the repository root, because the repository is mounted at the same path inside the container:
+#   docker compose -f orchestration/compose.yaml up -d --wait
+# The Docker socket gives root access to the host, so the UI is bound to 127.0.0.1 only.
+name: cdr-airflow
+services:
+  airflow:
+    image: apache/airflow:slim-3.4.1-python3.12
+    restart: unless-stopped
+    command: standalone
+    # Must own the repository files: 0 for root, or export AIRFLOW_UID=$(id -u).
+    user: "${AIRFLOW_UID:-0}:0"
+    group_add: ["${DOCKER_GID:-0}"]
+    environment:
+      CDR_PROJECT_DIR: ${PWD}
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_FOLDER: ${PWD}/orchestration/dags
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      # Long tasks must survive stalls of the SQLite metadata database.
+      AIRFLOW__SCHEDULER__TASK_INSTANCE_HEARTBEAT_TIMEOUT: "1800"
+    ports:
+      - "127.0.0.1:${AIRFLOW_PORT:-18088}:8080"
+    volumes:
+      - airflow-home:/opt/airflow
+      - ${PWD}:${PWD}
+      - /var/run/docker.sock:/var/run/docker.sock
+      # The image has the docker CLI but not the compose plugin.
+      - /usr/libexec/docker/cli-plugins/docker-compose:/usr/local/lib/docker/cli-plugins/docker-compose:ro
+    healthcheck:
+      test: [CMD, curl, -fsS, "http://127.0.0.1:8080/api/v2/monitor/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+volumes:
+  airflow-home:
